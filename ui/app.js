@@ -1,6 +1,8 @@
 const { invoke, Channel } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 
+import { PRESETS, inferProtocol, presetForProvider } from "./presets.js";
+
 const $ = (id) => document.getElementById(id);
 const qEl = $("q");
 const answerEl = $("answer");
@@ -10,32 +12,32 @@ const askView = $("ask");
 const settingsView = $("settings");
 
 let config = { hotkey: "", active: "", providers: [] };
-let history = [];
+let sessionFile = { active: "", sessions: [] };
 let streaming = false;
 let lastAnswer = "";
-let lastPrompt = "";
-let delArmed = false;
-
-// 新建服务商时的预设；已保存的档案才是真正在用的配置
-const PRESETS = [
-  { name: "OpenAI", protocol: "openai", base_url: "https://api.openai.com/v1", model: "gpt-4o-mini" },
-  { name: "DeepSeek", protocol: "openai", base_url: "https://api.deepseek.com/v1", model: "deepseek-chat" },
-  { name: "通义千问", protocol: "openai", base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1", model: "qwen-plus" },
-  { name: "Kimi", protocol: "openai", base_url: "https://api.moonshot.cn/v1", model: "moonshot-v1-8k" },
-  { name: "智谱 GLM", protocol: "openai", base_url: "https://open.bigmodel.cn/api/paas/v4", model: "glm-4-flash" },
-  { name: "SiliconFlow", protocol: "openai", base_url: "https://api.siliconflow.cn/v1", model: "Qwen/Qwen2.5-7B-Instruct" },
-  { name: "OpenRouter", protocol: "openai", base_url: "https://openrouter.ai/api/v1", model: "openai/gpt-4o-mini" },
-  { name: "Anthropic", protocol: "anthropic", base_url: "https://api.anthropic.com/v1", model: "claude-sonnet-4-5" },
-  { name: "Gemini", protocol: "gemini", base_url: "https://generativelanguage.googleapis.com/v1beta", model: "gemini-2.0-flash" },
-  { name: "Ollama 本地", protocol: "openai", base_url: "http://127.0.0.1:11434/v1", model: "llama3.2" },
-  { name: "自定义", protocol: "openai", base_url: "", model: "" },
-];
+let editId = "";
+let manualProto = false;
+let fetchedModels = false;
+let delArmedId = "";
+let delSessionId = "";
+let persistTimer = 0;
+let keyTimer = 0;
 
 const newId = () => "p" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
-const activeProvider = () => config.providers.find((p) => p.id === config.active);
+// 按码点截断：UTF-16 slice 会切出孤立代理项，serde_json 拒绝整份 save_sessions 负载
+const cut = (s, n) => Array.from(s).slice(0, n).join("");
+const providerById = (id) => config.providers.find((p) => p.id === id);
+const activeProvider = () => providerById(config.active);
+const curSession = () => sessionFile.sessions.find((s) => s.id === sessionFile.active);
+// ask 的上下文始终来自当前会话，避免「切走再切回丢历史」
+const sessionHistory = () => (curSession()?.messages || []).slice(-6);
 
 const ESC = (s) =>
-  s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  String(s)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
 
 function md(src) {
   const blocks = [];
@@ -88,8 +90,6 @@ function resetView() {
   answerEl.textContent = "";
   actionsEl.hidden = true;
   lastAnswer = "";
-  lastPrompt = "";
-  history = [];
   statusEl.textContent = "Enter 发送 · Shift+Enter 换行 · Esc 隐藏";
 }
 
@@ -98,11 +98,183 @@ function setBusy(busy) {
   statusEl.textContent = busy ? "生成中…" : "Enter 发送 · Shift+Enter 换行 · Esc 隐藏";
 }
 
+// ---------- 会话 ----------
+
+const newSessionObj = () => ({ id: newId(), title: "新会话", updated_at: Date.now(), messages: [] });
+
+function relTime(t) {
+  const d = Date.now() - (t || 0);
+  if (d < 60e3) return "刚刚";
+  if (d < 3600e3) return Math.floor(d / 60e3) + " 分钟前";
+  if (d < 86400e3) return Math.floor(d / 3600e3) + " 小时前";
+  if (d < 7 * 86400e3) return Math.floor(d / 86400e3) + " 天前";
+  return new Date(t).toLocaleDateString("zh-CN");
+}
+
+async function persistSessions() {
+  try {
+    await invoke("save_sessions", { file: sessionFile });
+  } catch (e) {
+    // 内存数据保留，下次再存；不清空
+    statusEl.textContent = "会话保存失败";
+  }
+}
+
+async function loadSessions() {
+  try {
+    const f = await invoke("get_sessions");
+    if (f && Array.isArray(f.sessions)) {
+      sessionFile = { active: f.active || "", sessions: f.sessions };
+    }
+  } catch (e) {
+    sessionFile = { active: "", sessions: [] };
+  }
+  if (!sessionFile.sessions.length) sessionFile.sessions.push(newSessionObj());
+  if (!curSession()) sessionFile.active = sessionFile.sessions[0].id;
+  applySession();
+  renderSessions();
+}
+
+// 把当前会话的最后一条回答放回 #answer，切回旧会话能看到上次答到哪
+function applySession() {
+  resetView();
+  qEl.value = "";
+  const s = curSession();
+  if (!s) return;
+  const last = [...s.messages].reverse().find((m) => m.role === "assistant");
+  if (last && last.content) {
+    lastAnswer = last.content;
+    render(last.content);
+    actionsEl.hidden = false;
+  }
+}
+
+function renderSessions() {
+  const box = $("sess-list");
+  box.textContent = "";
+  for (const s of sessionFile.sessions) {
+    const row = document.createElement("div");
+    row.className = "sess-row" + (s.id === sessionFile.active ? " on" : "");
+    row.dataset.id = s.id;
+    row.innerHTML =
+      `<span class="sess-nm">${ESC(s.title || "新会话")}</span>` +
+      `<span class="sess-tm">${relTime(s.updated_at)}</span>` +
+      `<span class="sess-act">` +
+      `<button class="link" data-act="rename">改名</button>` +
+      `<button class="link" data-act="del">${delSessionId === s.id ? "确认删除" : "删除"}</button>` +
+      `</span>`;
+    box.append(row);
+  }
+  $("sess-title").textContent = curSession()?.title || "新会话";
+}
+
+function openPanel(open) {
+  $("sess-panel").hidden = !open;
+  if (open) renderSessions();
+}
+
+function switchSession(id) {
+  if (sessionFile.active !== id) {
+    sessionFile.active = id;
+    persistSessions();
+  }
+  applySession();
+  renderSessions();
+  openPanel(false);
+}
+
+function createSession() {
+  const s = newSessionObj();
+  sessionFile.sessions.unshift(s);
+  sessionFile.active = s.id;
+  persistSessions();
+  applySession();
+  renderSessions();
+  openPanel(false);
+  qEl.focus();
+}
+
+function deleteSession(id) {
+  if (delSessionId !== id) {
+    delSessionId = id;
+    renderSessions();
+    setTimeout(() => {
+      if (delSessionId === id) {
+        delSessionId = "";
+        renderSessions();
+      }
+    }, 3000);
+    return;
+  }
+  delSessionId = "";
+  sessionFile.sessions = sessionFile.sessions.filter((s) => s.id !== id);
+  if (!sessionFile.sessions.length) sessionFile.sessions.push(newSessionObj());
+  if (!curSession()) sessionFile.active = sessionFile.sessions[0].id;
+  persistSessions();
+  applySession();
+  renderSessions();
+}
+
+function startRename(row, s) {
+  const nm = row.querySelector(".sess-nm");
+  const inp = document.createElement("input");
+  inp.className = "sess-rename";
+  inp.value = s.title || "";
+  nm.replaceWith(inp);
+  inp.focus();
+  inp.select();
+  let cancelled = false;
+  inp.addEventListener("click", (e) => e.stopPropagation());
+  inp.addEventListener("keydown", (e) => {
+    e.stopPropagation();
+    if (e.key === "Enter") {
+      e.preventDefault();
+      inp.blur();
+    } else if (e.key === "Escape") {
+      cancelled = true;
+      inp.blur();
+    }
+  });
+  inp.addEventListener("blur", () => {
+    const v = inp.value.trim();
+    if (!cancelled && v && v !== s.title) {
+      s.title = cut(v, 40);
+      s.updated_at = Date.now();
+      persistSessions();
+    }
+    renderSessions();
+  });
+}
+
+$("sess-btn").onclick = () => openPanel($("sess-panel").hidden);
+$("sess-new").onclick = () => createSession();
+
+$("sess-list").onclick = (e) => {
+  const row = e.target.closest(".sess-row");
+  if (!row) return;
+  const s = sessionFile.sessions.find((x) => x.id === row.dataset.id);
+  if (!s) return;
+  const act = e.target.closest("button")?.dataset.act;
+  if (act === "rename") return startRename(row, s);
+  if (act === "del") return deleteSession(s.id);
+  switchSession(s.id);
+};
+
+document.addEventListener("pointerdown", (e) => {
+  if (!$("sess-panel").hidden && !e.target.closest("#sess-wrap")) openPanel(false);
+});
+
+// ---------- 问答 ----------
+
 async function send() {
   const prompt = qEl.value.trim();
   if (!prompt || streaming) return;
 
-  lastPrompt = prompt;
+  // 流式期间用户可能切会话，回答必须记回发起时那个会话
+  const target = curSession();
+  // 提问与答案留在 send 的闭包里：resetView() 可能流式中途被触发（prefill/切会话），清不到它们
+  const p0 = prompt;
+  let acc = "";
   qEl.value = "";
   answerEl.hidden = false;
   answerEl.textContent = "";
@@ -113,27 +285,58 @@ async function send() {
   const channel = new Channel();
   channel.onmessage = (ev) => {
     if (ev.t === "Delta") {
-      lastAnswer += ev.v;
-      render(lastAnswer);
+      acc += ev.v;
+      lastAnswer = acc;
+      render(acc);
     } else if (ev.t === "Done") {
       setBusy(false);
-      actionsEl.hidden = false;
-      if (!lastAnswer) render("（空回答）");
+      if (acc) {
+        // acc 才是权威答案：中途 resetView 可能已清空 lastAnswer，复制按钮还要用它
+        lastAnswer = acc;
+        recordTurn(target, p0, acc);
+        // 回答期间用户切走了：不把旧会话的回答写进新会话的视图
+        if (target !== curSession()) {
+          const draft = qEl.value;
+          applySession();
+          qEl.value = draft;
+        } else actionsEl.hidden = false;
+      } else {
+        actionsEl.hidden = false;
+        render("（空回答）");
+      }
     } else if (ev.t === "Error") {
       setBusy(false);
-      answerEl.hidden = false;
-      answerEl.innerHTML = `<p class="err">${ESC(ev.v)}</p>`;
+      // 与 Done 一致：错误不写进用户已经切过去的会话，但仍要告知失败
+      if (target !== curSession()) {
+        const draft = qEl.value;
+        applySession();
+        qEl.value = draft;
+        statusEl.textContent = "上一会话请求失败";
+      } else {
+        answerEl.hidden = false;
+        answerEl.innerHTML = `<p class="err">${ESC(ev.v)}</p>`;
+      }
       if (/API Key|服务商/.test(ev.v)) showSettings();
     }
   };
 
   try {
-    await invoke("ask", { prompt, history, channel });
+    await invoke("ask", { prompt, history: sessionHistory(), channel });
   } catch (e) {
     setBusy(false);
     answerEl.hidden = false;
     answerEl.innerHTML = `<p class="err">${ESC(String(e))}</p>`;
   }
+}
+
+function recordTurn(s, prompt, answer) {
+  // 会话可能在回答期间被删除：别写进已脱离列表的对象
+  if (!s || !sessionFile.sessions.includes(s)) return;
+  if (s.title === "新会话" && prompt) s.title = cut(prompt, 20);
+  s.messages.push({ role: "user", content: prompt }, { role: "assistant", content: answer });
+  s.updated_at = Date.now();
+  persistSessions();
+  renderSessions();
 }
 
 function copyText(text) {
@@ -150,23 +353,7 @@ function copyText(text) {
   }
 }
 
-function fillProviderSelect() {
-  const sel = $("s-provider");
-  sel.textContent = "";
-  const saved = document.createElement("optgroup");
-  saved.label = "已保存";
-  for (const p of config.providers) {
-    saved.append(new Option(p.name || p.base_url || "未命名", p.id));
-  }
-  sel.append(saved);
-
-  const add = document.createElement("optgroup");
-  add.label = "新建服务商";
-  PRESETS.forEach((p, i) => add.append(new Option(`＋ ${p.name}`, "new:" + i)));
-  sel.append(add);
-
-  sel.value = config.active;
-}
+// ---------- 服务商 ----------
 
 function setTestState(text, kind) {
   const el = $("test-state");
@@ -174,176 +361,342 @@ function setTestState(text, kind) {
   el.textContent = text;
 }
 
-const PROTO_HINT = {
-  openai: { base: "https://api.openai.com/v1", model: "gpt-4o-mini" },
-  anthropic: { base: "https://api.anthropic.com/v1", model: "claude-sonnet-4-5" },
-  gemini: { base: "https://generativelanguage.googleapis.com/v1beta", model: "gemini-2.0-flash" },
-};
-
-function fillHints() {
-  const h = PROTO_HINT[$("s-protocol").value] || PROTO_HINT.openai;
-  $("s-base").placeholder = h.base;
-  $("s-model").placeholder = h.model;
-}
-
-function loadForm(p) {
-  $("s-provider").value = p.id;
-  $("s-name").value = p.name;
-  $("s-protocol").value = p.protocol;
-  $("s-base").value = p.base_url;
-  $("s-model").value = p.model;
-  $("s-key").value = "";
-  $("model-list").textContent = "";
-  fillHints();
-  setTestState("", "muted");
-  invoke("key_status", { providerId: p.id }).then((ok) => {
-    $("key-state").textContent = ok ? "· 已保存" : "· 未设置";
-    $("s-key").placeholder = ok ? "已保存，留空则不修改" : "粘贴 API Key";
+function saveConfigNow() {
+  clearTimeout(persistTimer);
+  persistTimer = 0;
+  return invoke("set_config", { config }).catch((e) => {
+    setTestState(`配置保存失败：${String(e).slice(0, 60)}`, "err");
   });
 }
 
-function commitDraft() {
-  const p = activeProvider();
-  if (!p) return null;
+function scheduleSaveConfig() {
+  clearTimeout(persistTimer);
+  persistTimer = setTimeout(saveConfigNow, 400);
+}
+
+function renderCards() {
+  const box = $("provider-cards");
+  box.textContent = "";
+  for (const p of config.providers) {
+    const pre = presetForProvider(p);
+    const card = document.createElement("div");
+    card.className = "card" + (p.id === config.active ? " on" : "") + (p.id === editId ? " editing" : "");
+    card.dataset.id = p.id;
+    card.innerHTML =
+      `<span class="badge">${ESC((pre && pre.initial) || (p.name || "?")[0])}</span>` +
+      `<span class="cbody"><span class="cname">${ESC(p.name || "未命名")}</span>` +
+      `<span class="cmeta">${ESC(p.model || "未指定模型")}</span></span>` +
+      (p.id === config.active ? '<span class="tag">使用中</span>' : "") +
+      `<span class="cact">` +
+      `<button class="link" data-act="edit">编辑</button>` +
+      `<button class="link" data-act="del">${delArmedId === p.id ? "确认删除" : "删除"}</button>` +
+      `</span>`;
+    // 品牌色用 CSSOM 赋值：CSP style-src 'self' 会拦内联 style 属性
+    card.querySelector(".badge").style.background = pre ? pre.color : "#4c8dff";
+    box.append(card);
+  }
+}
+
+$("provider-cards").onclick = async (e) => {
+  const card = e.target.closest(".card");
+  if (!card) return;
+  const id = card.dataset.id;
+  const act = e.target.closest("button")?.dataset.act;
+
+  if (act === "del") {
+    if (config.providers.length <= 1) return setTestState("至少保留一个服务商", "err");
+    if (delArmedId !== id) {
+      delArmedId = id;
+      renderCards();
+      setTimeout(() => {
+        if (delArmedId === id) {
+          delArmedId = "";
+          renderCards();
+        }
+      }, 3000);
+      return;
+    }
+    delArmedId = "";
+    config.providers = config.providers.filter((p) => p.id !== id);
+    if (!providerById(config.active)) config.active = config.providers[0].id;
+    if (editId === id) editId = config.active;
+    await saveConfigNow();
+    renderCards();
+    openEdit(editId);
+    return;
+  }
+
+  if (act === "edit") return openEdit(id);
+
+  if (config.active !== id) {
+    config.active = id;
+    editId = id;
+    await saveConfigNow();
+    renderCards();
+  }
+  openEdit(id);
+};
+
+function renderCatalog() {
+  const q = $("catalog-q").value.trim().toLowerCase();
+  const box = $("catalog-list");
+  box.textContent = "";
+  const list = PRESETS.filter(
+    (x) => !q || [x.name, x.key, x.home, x.base_url].join(" ").toLowerCase().includes(q),
+  );
+  if (!list.length) {
+    box.innerHTML = '<div class="catalog-empty">没有匹配的服务商</div>';
+    return;
+  }
+  for (const x of list) {
+    const item = document.createElement("button");
+    item.className = "catalog-item";
+    item.dataset.key = x.key;
+    item.innerHTML =
+      `<span class="badge">${ESC(x.initial)}</span>` +
+      `<span class="cbody"><span class="cname">${ESC(x.name)}</span>` +
+      `<span class="cmeta">${ESC(x.base_url || "自行填写地址")}</span></span>`;
+    item.querySelector(".badge").style.background = x.color;
+    box.append(item);
+  }
+}
+
+$("add-provider").onclick = () => {
+  const cat = $("catalog");
+  cat.hidden = !cat.hidden;
+  if (!cat.hidden) {
+    $("catalog-q").value = "";
+    renderCatalog();
+    $("catalog-q").focus();
+  }
+};
+
+$("catalog-q").addEventListener("input", renderCatalog);
+
+$("catalog-list").onclick = async (e) => {
+  const item = e.target.closest(".catalog-item");
+  if (!item) return;
+  const preset = PRESETS.find((x) => x.key === item.dataset.key);
+  if (!preset) return;
+  const p = {
+    id: newId(),
+    name: preset.name,
+    protocol: preset.protocol,
+    base_url: preset.base_url,
+    model: preset.models[0] || "",
+  };
+  config.providers.push(p);
+  config.active = p.id;
+  await saveConfigNow();
+  $("catalog").hidden = true;
+  renderCards();
+  openEdit(p.id);
+};
+
+const PROTO_NAME = { openai: "OpenAI 兼容", anthropic: "Anthropic", gemini: "Gemini" };
+
+function fillModelDatalist(names) {
+  const dl = $("model-list");
+  dl.textContent = "";
+  for (const m of names) dl.append(new Option(m, m));
+}
+
+function updateProtoLine() {
+  const proto = $("s-protocol").value;
+  $("proto-line").textContent = `协议：${PROTO_NAME[proto]}（${manualProto ? "已手动指定" : "自动识别"}）`;
+  const h = PRESETS.find((x) => x.protocol === proto);
+  if (!$("s-base").value.trim()) $("s-base").placeholder = h?.base_url || "";
+  if (!$("s-model").value.trim()) $("s-model").placeholder = h?.models?.[0] || "";
+}
+
+function openEdit(id) {
+  const p = providerById(id);
+  if (!p) {
+    $("edit").hidden = true;
+    editId = "";
+    return;
+  }
+  editId = p.id;
+  manualProto = p.protocol !== inferProtocol(p.base_url);
+  fetchedModels = false;
+  $("edit").hidden = false;
+  $("s-name").value = p.name;
+  $("s-base").value = p.base_url;
+  $("s-model").value = p.model;
+  $("s-protocol").value = p.protocol;
+  $("s-key").value = "";
+  $("model-hint").textContent = "";
+  fillModelDatalist(presetForProvider(p)?.models || []);
+  updateProtoLine();
+  setTestState("", "muted");
+  $("key-state").textContent = "· 检查中";
+  $("s-key").placeholder = "留空则不修改";
+  invoke("key_status", { providerId: p.id })
+    .then((ok) => {
+      if (editId !== p.id) return;
+      $("key-state").textContent = ok ? "· 已保存" : "· 未设置";
+      $("s-key").placeholder = ok ? "已保存，留空则不修改" : "粘贴 API Key";
+      if (ok && !p.model) autoFetchModels();
+    })
+    .catch(() => {
+      $("key-state").textContent = "";
+    });
+}
+
+// 模型为空且已有（或正在输入）Key 时自动拉一次列表，失败只留灰色提示
+async function autoFetchModels() {
+  const p = providerById(editId);
+  if (!p || fetchedModels || p.model) return;
+  fetchedModels = true;
+  try {
+    const list = await invoke("list_models", { provider: p, key: $("s-key").value.trim() });
+    if (editId !== p.id) return;
+    if (list.length) fillModelDatalist(list);
+    $("model-hint").textContent = `已获取 ${list.length} 个模型，可下拉挑选`;
+  } catch (e) {
+    if (editId !== p.id) return;
+    $("model-hint").textContent = "无法获取模型列表，请手动填写模型名";
+  }
+}
+
+function applyEdits() {
+  const p = providerById(editId);
+  if (!p || $("edit").hidden) return null;
   p.name = $("s-name").value.trim() || p.name || "未命名";
-  p.protocol = $("s-protocol").value;
   p.base_url = $("s-base").value.trim();
   p.model = $("s-model").value.trim();
+  p.protocol = $("s-protocol").value;
   return p;
 }
 
-function showSettings() {
-  askView.hidden = true;
-  settingsView.hidden = false;
-  fillProviderSelect();
-  const p = activeProvider();
-  if (p) loadForm(p);
-}
-
-function showAsk() {
-  settingsView.hidden = true;
-  askView.hidden = false;
-  qEl.focus();
-}
-
-async function loadConfig() {
-  config = await invoke("get_config");
-  const p = activeProvider();
-  const ok = p ? await invoke("key_status", { providerId: p.id }) : false;
-  if (!ok) showSettings();
-}
-
-$("close").onclick = () => invoke("hide_window");
-$("settings-btn").onclick = showSettings;
-$("back").onclick = showAsk;
-$("s-protocol").onchange = fillHints;
-
-$("s-provider").onchange = async () => {
-  const v = $("s-provider").value;
-  if (v.startsWith("new:")) {
-    const preset = PRESETS[Number(v.slice(4))];
-    commitDraft();
-    const p = {
-      id: newId(),
-      name: preset.name,
-      protocol: preset.protocol,
-      base_url: preset.base_url,
-      model: preset.model,
-    };
-    config.providers.push(p);
-    config.active = p.id;
-    await invoke("set_config", { config });
-    fillProviderSelect();
-    loadForm(p);
-    return;
+$("edit").addEventListener("input", (e) => {
+  if (e.target.id === "s-base" && !manualProto) {
+    $("s-protocol").value = inferProtocol($("s-base").value);
   }
-  commitDraft();
-  config.active = v;
-  await invoke("set_config", { config });
-  loadForm(activeProvider());
-};
+  if (e.target.id === "s-model") $("model-hint").textContent = "";
+  updateProtoLine();
+  applyEdits();
+  renderCards();
+  scheduleSaveConfig();
+  if (e.target.id === "s-key" && $("s-key").value.trim()) {
+    clearTimeout(keyTimer);
+    keyTimer = setTimeout(autoFetchModels, 700);
+  }
+});
 
-$("s-del").onclick = async () => {
-  if (config.providers.length <= 1) {
-    setTestState("至少保留一个服务商", "err");
-    return;
+$("edit").addEventListener("change", (e) => {
+  if (e.target.id !== "s-protocol") return;
+  manualProto = true;
+  updateProtoLine();
+  applyEdits();
+  scheduleSaveConfig();
+});
+
+$("s-models").onclick = async () => {
+  const p = applyEdits();
+  if (!p) return;
+  const btn = $("s-models");
+  btn.disabled = true;
+  $("model-hint").textContent = "拉取中…";
+  try {
+    const list = await invoke("list_models", { provider: p, key: $("s-key").value.trim() });
+    if (editId !== p.id) return;
+    fillModelDatalist(list);
+    $("model-hint").textContent = `已获取 ${list.length} 个模型，点模型框可挑选`;
+  } catch (e) {
+    $("model-hint").textContent = `无法获取列表，请手动填写模型名 · ${String(e).slice(0, 60)}`;
+  } finally {
+    btn.disabled = false;
   }
-  if (!delArmed) {
-    delArmed = true;
-    $("s-del").textContent = "再点一次确认删除";
-    setTimeout(() => {
-      delArmed = false;
-      $("s-del").textContent = "删除此服务商";
-    }, 3000);
-    return;
-  }
-  delArmed = false;
-  $("s-del").textContent = "删除此服务商";
-  config.providers = config.providers.filter((p) => p.id !== config.active);
-  config.active = config.providers[0].id;
-  await invoke("set_config", { config });
-  fillProviderSelect();
-  loadForm(activeProvider());
 };
 
 $("save").onclick = async () => {
-  const p = commitDraft();
+  const p = applyEdits();
   if (!p) return;
   if (!p.base_url || !p.model) {
     setTestState("接口地址和模型不能为空", "err");
     return;
   }
-  await invoke("set_config", { config });
+  setTestState("保存中…");
+  await saveConfigNow();
   const key = $("s-key").value.trim();
   if (key) {
-    await invoke("set_key", { providerId: p.id, key });
+    try {
+      await invoke("set_key", { providerId: p.id, key });
+    } catch (e) {
+      // 凭据写入失败时保留输入框里的 Key，不静默卡在「保存中…」
+      setTestState(`保存 Key 失败：${String(e).slice(0, 60)}`, "err");
+      return;
+    }
     $("s-key").value = "";
   }
-  const ok = await invoke("key_status", { providerId: p.id });
+  const ok = await invoke("key_status", { providerId: p.id }).catch(() => false);
   $("key-state").textContent = ok ? "· 已保存" : "· 未设置";
   $("s-key").placeholder = ok ? "已保存，留空则不修改" : "粘贴 API Key";
-  showAsk();
-  statusEl.textContent = "已保存";
-};
 
-$("test").onclick = async () => {
-  const p = commitDraft();
-  if (!p) return;
   setTestState("测试中…");
+  let r;
   try {
-    const r = await invoke("test_connection", {
-      provider: p,
-      key: $("s-key").value.trim(),
-    });
-    const ms = r.ok && r.latencyMs ? ` · ${r.latencyMs}ms` : "";
-    setTestState(`${r.ok ? "✓" : "✕"} ${r.message}${ms}`, r.ok ? "ok" : "err");
+    r = await invoke("test_connection", { provider: p, key });
   } catch (e) {
     setTestState(String(e), "err");
+    return;
   }
+  const ms = r.ok && r.latencyMs ? ` · ${r.latencyMs}ms` : "";
+  if (!r.ok) {
+    setTestState(`✕ ${r.message}${ms}`, "err");
+    return;
+  }
+  setTestState(`✓ ${r.message}${ms}`, "ok");
+  setTimeout(() => {
+    showAsk();
+    statusEl.textContent = "已保存";
+  }, 1200);
 };
 
-$("s-models").onclick = async () => {
-  const p = commitDraft();
-  if (!p) return;
-  const btn = $("s-models");
-  btn.disabled = true;
-  setTestState("拉取中…");
+// ---------- 视图切换 ----------
+
+function showSettings() {
+  askView.hidden = true;
+  settingsView.hidden = false;
+  openPanel(false);
+  renderCards();
+  if (editId) openEdit(editId);
+  else if (activeProvider()) openEdit(config.active);
+  else $("edit").hidden = true;
+}
+
+// 离开设置页前把未落盘的编辑补存，避免「改了没保存就切换」丢数据
+async function leaveSettings() {
+  if (applyEdits()) await saveConfigNow();
+  settingsView.hidden = true;
+  askView.hidden = false;
+  qEl.focus();
+}
+
+function showAsk() {
+  leaveSettings();
+}
+
+async function loadConfig() {
   try {
-    const list = await invoke("list_models", {
-      provider: p,
-      key: $("s-key").value.trim(),
-    });
-    const dl = $("model-list");
-    dl.textContent = "";
-    for (const m of list) dl.append(new Option(m, m));
-    setTestState(`已获取 ${list.length} 个模型，点模型框可挑选`, "ok");
+    config = await invoke("get_config");
   } catch (e) {
-    $("model-list").textContent = "";
-    setTestState(`无法获取列表，请手动填写模型名 · ${String(e).slice(0, 80)}`, "err");
-  } finally {
-    btn.disabled = false;
+    statusEl.textContent = "读取配置失败";
+    return;
   }
+  const p = activeProvider();
+  const ok = p ? await invoke("key_status", { providerId: p.id }).catch(() => false) : false;
+  if (!ok) showSettings();
+}
+
+$("close").onclick = () => {
+  applyEdits();
+  saveConfigNow();
+  invoke("hide_window");
 };
+$("settings-btn").onclick = showSettings;
+$("back").onclick = () => leaveSettings();
 
 $("copy").onclick = () => {
   copyText(lastAnswer);
@@ -353,11 +706,6 @@ $("copy").onclick = () => {
 
 $("followup").onclick = () => {
   if (!lastAnswer) return;
-  history = [
-    ...history,
-    { role: "user", content: lastPrompt },
-    { role: "assistant", content: lastAnswer },
-  ].slice(-6);
   answerEl.hidden = true;
   answerEl.textContent = "";
   actionsEl.hidden = true;
@@ -365,6 +713,8 @@ $("followup").onclick = () => {
 };
 
 $("new").onclick = () => {
+  // 当前会话还是空的就只清视图，避免脏下一串空白会话
+  if (curSession()?.messages.length) return createSession();
   resetView();
   qEl.value = "";
   qEl.focus();
@@ -385,6 +735,7 @@ qEl.addEventListener("input", () => {
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
     e.preventDefault();
+    if (!$("sess-panel").hidden) return openPanel(false);
     invoke("hide_window");
   }
 });
@@ -406,3 +757,4 @@ listen("goto-settings", () => {
 });
 
 loadConfig();
+loadSessions();

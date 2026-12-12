@@ -99,6 +99,35 @@ struct Turn {
     content: String,
 }
 
+#[derive(Serialize, Deserialize, Clone)]
+struct Session {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    updated_at: i64,
+    #[serde(default)]
+    messages: Vec<Turn>,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+struct SessionFile {
+    #[serde(default)]
+    active: String,
+    #[serde(default)]
+    sessions: Vec<Session>,
+}
+
+impl Default for SessionFile {
+    fn default() -> Self {
+        SessionFile {
+            active: String::new(),
+            sessions: Vec::new(),
+        }
+    }
+}
+
 #[derive(Clone, Serialize)]
 #[serde(tag = "t", content = "v")]
 enum StreamEvent {
@@ -117,6 +146,21 @@ fn write_config(app: &AppHandle, config: &Config) -> Result<(), String> {
     let path = config_path(app)?;
     let raw = serde_json::to_string_pretty(config).map_err(|e| e.to_string())?;
     std::fs::write(path, raw).map_err(|e| e.to_string())
+}
+
+fn sessions_path(app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir.join("sessions.json"))
+}
+
+fn write_sessions(app: &AppHandle, file: &SessionFile) -> Result<(), String> {
+    let path = sessions_path(app)?;
+    let raw = serde_json::to_string_pretty(file).map_err(|e| e.to_string())?;
+    // 先写同目录临时文件再 rename：中途被杀不会留下半截 JSON
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, raw).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
 }
 
 /// 旧版单服务商配置转换为档案列表；第二个返回值表示是否需要回写迁移结果
@@ -151,6 +195,16 @@ fn parse_config(raw: &str) -> (Config, bool) {
         providers: vec![p],
     };
     (cfg, true)
+}
+
+fn normalize_sessions(mut file: SessionFile) -> SessionFile {
+    file.sessions.retain(|s| !s.id.is_empty());
+    if file.sessions.is_empty() {
+        file.active.clear();
+    } else if !file.sessions.iter().any(|s| s.id == file.active) {
+        file.active = file.sessions[0].id.clone();
+    }
+    file
 }
 
 fn normalize(mut cfg: Config) -> Config {
@@ -231,6 +285,32 @@ fn set_config(app: AppHandle, config: Config) -> Result<(), String> {
         }
     }
     write_config(&app, &config)
+}
+
+/// 解析会话文件（容 BOM）；None 表示内容损坏
+fn parse_sessions(raw: &str) -> Option<SessionFile> {
+    serde_json::from_str::<SessionFile>(raw.trim_start_matches('\u{feff}')).ok()
+}
+
+/// 读取会话列表；文件缺失时用空列表，损坏时先另存为 sessions.json.bad 再返回空列表
+#[tauri::command]
+fn get_sessions(app: AppHandle) -> Result<SessionFile, String> {
+    let path = sessions_path(&app)?;
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return Ok(SessionFile::default());
+    };
+    let Some(file) = parse_sessions(&raw) else {
+        // 留着用户可能还能救的历史，别让前端下一次保存盖掉；rename 失败也照样返回默认值
+        let _ = std::fs::rename(&path, path.with_extension("json.bad"));
+        return Ok(SessionFile::default());
+    };
+    Ok(normalize_sessions(file))
+}
+
+/// 保存会话列表，写入前规范化 active 与空会话
+#[tauri::command]
+fn save_sessions(app: AppHandle, file: SessionFile) -> Result<(), String> {
+    write_sessions(&app, &normalize_sessions(file))
 }
 
 #[tauri::command]
@@ -536,7 +616,9 @@ pub fn run() {
             hide_window,
             ask,
             list_models,
-            test_connection
+            test_connection,
+            get_sessions,
+            save_sessions
         ])
         .setup(|app| {
             let handle = app.handle().clone();
@@ -634,7 +716,66 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_config, Protocol};
+    use super::{
+        normalize_sessions, parse_config, parse_sessions, Protocol, Session, SessionFile, Turn,
+    };
+
+    fn session(id: &str) -> Session {
+        Session {
+            id: id.into(),
+            title: String::new(),
+            updated_at: 0,
+            messages: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn drops_empty_session_id() {
+        let file = normalize_sessions(SessionFile {
+            active: "a".into(),
+            sessions: vec![session(""), session("a")],
+        });
+        assert_eq!(file.sessions.len(), 1);
+        assert_eq!(file.active, "a");
+    }
+
+    #[test]
+    fn falls_back_active_to_first_session() {
+        let file = normalize_sessions(SessionFile {
+            active: "gone".into(),
+            sessions: vec![session("a"), session("b")],
+        });
+        assert_eq!(file.active, "a");
+    }
+
+    #[test]
+    fn clears_active_when_no_sessions() {
+        let file = normalize_sessions(SessionFile {
+            active: "a".into(),
+            sessions: vec![session("")],
+        });
+        assert!(file.sessions.is_empty());
+        assert!(file.active.is_empty());
+    }
+
+    #[test]
+    fn deserializes_missing_session_fields() {
+        let file = serde_json::from_str::<SessionFile>(r#"{"sessions":[{"id":"a"}]}"#).unwrap();
+        assert!(file.active.is_empty());
+        assert_eq!(file.sessions[0].id, "a");
+        assert!(file.sessions[0].title.is_empty());
+        assert_eq!(file.sessions[0].updated_at, 0);
+        assert!(file.sessions[0].messages.is_empty());
+        let empty = serde_json::from_str::<SessionFile>("{}").unwrap();
+        assert!(empty.sessions.is_empty());
+    }
+
+    #[test]
+    fn round_trips_turn_without_defaults() {
+        let t: Turn = serde_json::from_str(r#"{"role":"user","content":"hi"}"#).unwrap();
+        assert_eq!(t.role, "user");
+        assert_eq!(t.content, "hi");
+    }
 
     #[test]
     fn migrates_legacy_config() {
@@ -673,5 +814,43 @@ mod tests {
         assert_eq!(cfg.providers.len(), 1);
         assert_eq!(cfg.active, cfg.providers[0].id);
         assert_eq!(cfg.providers[0].protocol, Protocol::OpenAi);
+    }
+
+    #[test]
+    fn malformed_sessions_yield_none() {
+        assert!(parse_sessions(r#"{"sessions":[{"id":"a"}]}"#).is_some());
+        assert!(parse_sessions(r#"{"active":"a","sessions":["#).is_none());
+        assert!(parse_sessions(r#"{"sessions":[{"id":"a"}]"#).is_none());
+        assert!(parse_sessions("").is_none());
+    }
+
+    #[test]
+    fn round_trips_bom_prefixed_sessions() {
+        let src = SessionFile {
+            active: "a".into(),
+            sessions: vec![Session {
+                id: "a".into(),
+                title: "会话".into(),
+                updated_at: 1,
+                messages: vec![Turn {
+                    role: "user".into(),
+                    content: "hi".into(),
+                }],
+            }],
+        };
+        let raw = format!("\u{feff}{}", serde_json::to_string(&src).unwrap());
+        let file = normalize_sessions(parse_sessions(&raw).unwrap());
+        assert_eq!(file.active, "a");
+        assert_eq!(file.sessions[0].title, "会话");
+        assert_eq!(file.sessions[0].messages[0].content, "hi");
+    }
+
+    #[test]
+    fn get_sessions_normalizes_all_empty_ids() {
+        // 与 get_sessions 相同的两步：解析后立即规范化
+        let raw = r#"{"active":"x","sessions":[{"id":""}]}"#;
+        let file = normalize_sessions(parse_sessions(raw).unwrap());
+        assert!(file.sessions.is_empty());
+        assert!(file.active.is_empty());
     }
 }

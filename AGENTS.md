@@ -1,55 +1,66 @@
-<!-- pi-switch:preset:start -->
-# 通用开发规则
+# quickchat 项目约定
 
-## 沟通
+通用开发规则以全局 `AGENTS.md`（`C:\Users\zhangziheng\.agents\AGENTS.md`）为准，本文件只补充项目事实和项目特有约束。
 
-- 面向用户默认使用简体中文；代码、命令和技术标识保持英文。
-- 先说明影响和结论，再说明行动、待决策事项和必要证据。
-- 使用简洁、连贯、具体的表达；只有适合并列比较或按步骤执行时才使用列表。
-- 技术细节只保留有助于理解结论、判断风险或复现结果的部分。
+## 定位
 
-## 指令与范围
+一个「不想打断当前工作」的即时问答小工具：按 `Ctrl+Shift+Space` 弹出悬浮窗，剪贴板里的文本自动带入，回车即问，答案流式显示，Esc 或点到别处就消失。常驻托盘，不是需要专门打开的聊天应用。
 
-- 遵守系统、平台和安全约束；用户当前明确指令优先于 Skill、历史记忆和默认偏好。
-- 项目目录中的 `AGENTS.md` 只在该项目范围内补充或覆盖全局规则。
-- 修改前先读取相关代码、文档、配置和历史，确认调用方、测试、导出和配置入口。
-- 优先采用仓库已有的实现、依赖和约定；本地没有线索时再查外部资料。
-- 小改动直接完成；多文件重构、架构调整、依赖变更、删除或迁移前先说明影响和方案。
+目标按优先级：
 
-## 设计与实现
+1. **唤出与提问零成本** — 热键唤起、剪贴板自动带入（≤4000 字）、Enter 发送。
+2. **不干扰正在做的事** — 无边框置顶、失焦自动隐藏、`skipTaskbar`、托盘兜底；用完即消失。
+3. **单文件、无依赖负担** — 约 4 MB 单 exe（`bundle.active = false`），不写注册表。
 
-- 选择完全满足当前需求的最简单实现，避免推测性抽象、配置和间接层。
-- 从能端到端工作的最小版本开始，逐层增加能力；不要用尚未完成的复杂度替换已经可用的产品。
-- 保持组件模块化、职责边界清晰。
-- 不为过时路径保留向后兼容；删除无用路径，避免新增兼容层、回退逻辑或迁移代码。
-- 优先使用项目已有的依赖；需要新库时先检查现有依赖的文档和类型，确认没有合适能力后再添加。
-- 需要通用功能时优先使用成熟、维护良好的库，除非有明确理由，否则不重复实现。
-- 架构决策考虑长期维护，避免只解决眼前问题、以后计划替换的临时方案。
-- 修改共享函数前先检查所有调用方；修复根因，避免在调用点重复补丁。
-- 只实现当前目标需要的最小完整改动，不加入未提出的功能、抽象、配置或依赖。
+**已具备的能力**：
 
-## 执行
+- **会话管理**：多会话、可切换、可改名删除、跨启动保留。数据在 `%APPDATA%\com.quickchat.app\sessions.json`（`SessionFile { active, sessions }` / `Session { id, title, updated_at, messages }`），Rust 侧只读写落盘，状态在前端（`ui/app.js` 的 `sessionFile`）。`ask` 的上下文由当前会话 `messages` 派生，仍截断为最后 6 条。
+- **服务商配置**：`ui/presets.js` 内置 16 家服务商目录（地址、常用模型、品牌色），卡片点选即切换；接口地址自动推断协议；模型留空且有 Key 时可拉取列表。
+- **窗口可缩放**：`resizable: true`，最小 CSS 520×360。无边框窗口去掉 `shadow` 才能四边四角缩放（tao 在有阴影的无边框窗口上只允许拖上边缘）。
 
-- 用户开始新工作或修复问题后，持续推进到目标完成；在不影响目标的地方自主决策。
-- 提问前先完成已经授权且能形成可审查结果的工作。
-- 发现方案不适合目标时直接说明原因，并给出可执行的调整方案。
+**在扩的方向**（功能尚未完整，不是「不做」，实现时不要用现有简化结构把它们挡死）：
 
-## 测试与验证
+- **多模态**：图片、文件等输入。现状是纯文本：`src-tauri/src/main.rs` 的 `Turn { role: String, content: String }` 和 `protocol::build_body` 都按文本构造。加模态要改这两处的数据结构与三协议的消息体编码，给 `Turn` 补 `#[serde(default)]` 附件字段即可兼容旧会话；前端 CSP 的 `img-src 'self' data:` 已允许 base64 预览。
+- **前端能力优化**：前端可能变复杂。现状 `ui/` 是无打包器的静态目录（`app.js` 用原生 ES module，`presets.js` 与其同目录），「无前端打包器」是当前事实而非禁令；若复杂到确需构建链或框架，先和用户确认再引入，不要静默扩容。
 
-- 为可逆、低影响或只复述实现的改动不新增测试。
-- 运行与改动相称的类型检查、测试和必要的构建或探针。
-- 检查通过后，只有出现新改动、新失败或未解决疑点时才扩大验证范围。
-- 收尾删除本次产生且不再需要的临时文件，并报告未验证的边界和剩余风险。
+明确不做：
 
-## 工具与并行
+- **不做跨平台**：Windows 10/11 是唯一目标（需 WebView2；`keyring` 用了 `windows-native`，`foreground_is_ours` 只有 Windows 实现）。
+- **不做工具调用 / Agent 编排**：只做问答，不接 function calling 或自主执行。
 
-- 搜索文件和文本优先使用 `rg`、`rg --files`；独立读取和查询尽量批量执行。
-- 有 CLI 或 API 时优先使用；网页控制台没有可用接口时再使用已登录浏览器。
-- 只有存在真正独立的工作流且能节省时间或提升质量时才委派子 Agent；共享状态、连续决策和简单任务由当前 Agent 完成。
-- 委派任务必须明确输入、输出和完成判据；最终结论由主 Agent 汇总并验证。
+## 栈
 
-## 规则来源
+- Tauri v2 + WebView2，Rust edition 2021（`rust-version = "1.77"`）。
+- 前端当前为纯静态 HTML/CSS/JS，`ui/` 直接作为 `frontendDist`。
 
-- 全局规则以当前生效的 canonical `AGENTS.md` 为准；`CLAUDE.md` 只作兼容入口，不复制规则正文。
-- 项目事实、生产状态、历史决策和对外契约以项目级 `AGENTS.md` 及其指定的脚本、探针、决策记录和合同文件为准。
-<!-- pi-switch:preset:end -->
+## 目录
+
+- `ui/index.html` — 问答页 + 设置页两个视图，含 CSP meta。
+- `ui/app.js` — 状态机、流式渲染、手写 Markdown 子集（`render()`）、会话管理、服务商卡片与编辑表单。
+- `ui/presets.js` — 服务商目录 `PRESETS`、`inferProtocol()`（按地址推断协议）、`presetForProvider()`（按地址回填图标与品牌色）。
+- `ui/style.css` — 深色主题。
+- `src-tauri/src/main.rs` — 热键、托盘、窗口、配置读写、凭据、Tauri 命令、SSE 流式转发。
+- `src-tauri/src/protocol.rs` — 三种协议（OpenAi/Anthropic/Gemini）的端点、请求体、认证头、增量解析、模型列表解析及其单测。
+- `src-tauri/tauri.conf.json` — 窗口、CSP、bundle 配置。
+
+## 运行与验证
+
+- 构建：`cd src-tauri && cargo build --release` → `src-tauri\target\release\quickchat.exe`。
+- 测试：`cd src-tauri && cargo test`（当前 19 个用例）。改动 `protocol.rs` 或 `parse_config`/`normalize`/`normalize_sessions` 必须跑。
+- 前端语法检查：`node --input-type=module --check < ui/app.js`（`presets.js` 同理）。
+- 本机未装 `cargo tauri`；改前端无需额外构建步骤，但 UI 只能靠实际运行 exe 验证（无自动化 UI 测试），交付时说明验证到哪一步。可用 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS='--remote-debugging-port=9222'` 启动 exe，再用 CDP 在真实 WebView 里点击与截图，比 Win32 模拟点击可靠。
+
+## 项目边界
+
+- **API Key 不进前端、不进 `config.json`**：存 Windows 凭据管理器（service `quickchat`，账户名 = provider id）；`QUICKCHAT_API_KEY` 仅作调试兜底。这条不随功能扩展放宽。
+- **所有对外 HTTP 请求由 Rust 侧发出**。前端不做网络请求；CSP `connect-src` 不含外网，不要为图省事放宽。
+- **CSP 有两份**（`src-tauri/tauri.conf.json` 的 `app.security.csp` 与 `ui/index.html` 的 meta），改一处必须同步另一处。`style-src 'self'` 会拦 `style="..."` 内联样式，动态颜色要走 CSSOM（`el.style.background = ...`），别用属性拼字符串。
+- 配置在 `%APPDATA%\com.quickchat.app\config.json`，会话在 `sessions.json`；旧格式迁移只写 `config.json.bak`，不删用户原始数据。会话文件解析失败一律退回默认值，不覆盖原文件。
+- 协议差异只写在 `protocol.rs`，`main.rs` 不按协议分支（例外：`probe_chat` 里按协议设置探测用 token 上限的一处 match）。新增协议或新增消息形态 = 扩 `Protocol` 及 `endpoint`/`build_body`/`auth`/`parse_line`/`parse_models` 分支 + 单测。
+- 前后端契约是 10 个 Tauri 命令：`get_config`、`set_config`、`key_status`、`set_key`、`hide_window`、`ask`、`list_models`、`test_connection`、`get_sessions`、`save_sessions`；`ask` 通过 `Channel<StreamEvent>` 回传（`{"t":"Delta"|"Done"|"Error","v":...}`）。改签名或加命令要同步 `ui/app.js`。
+- 已知限制：Anthropic 固定 `max_tokens: 2048`；模型列表只取第一页。属于待改进项，改动前说明方案。
+
+## 规则补充
+
+- 给 `protocol.rs` 的解析/构造逻辑加行为时，扩展现有 `#[cfg(test)] mod tests`，不新建测试文件。
+- 不留调试探针；临时验证用 `QUICKCHAT_API_KEY` 或改后还原。

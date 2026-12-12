@@ -9,6 +9,16 @@
   <body>
     <div class="bar" data-tauri-drag-region>
       <span class="brand" data-tauri-drag-region>quickchat</span>
+      <div class="sess" id="sess-wrap">
+        <button id="sess-btn" class="sess-btn" title="切换会话">
+          <span id="sess-title">新会话</span>
+          <span class="caret">▾</span>
+        </button>
+        <div class="sess-panel" id="sess-panel" hidden>
+          <div class="sess-list" id="sess-list"></div>
+          <button id="sess-new" class="link sess-add">＋ 新建会话</button>
+        </div>
+      </div>
       <button id="close" class="icon" title="隐藏 (Esc)">×</button>
     </div>
 
@@ -28,51 +38,59 @@
     </main>
 
     <main id="settings" hidden>
-      <div class="field">
-        <span class="lbl">服务商</span>
-        <select id="s-provider"></select>
-      </div>
       <div class="scroll">
-        <div class="row">
+        <div class="sec-head">
+          <span class="lbl">服务商</span>
+          <button id="add-provider" class="link">＋ 添加服务商</button>
+        </div>
+        <div class="cards" id="provider-cards"></div>
+
+        <div class="catalog" id="catalog" hidden>
+          <input id="catalog-q" spellcheck="false" autocomplete="off" placeholder="搜索服务商名称" />
+          <div class="catalog-list" id="catalog-list"></div>
+        </div>
+
+        <div id="edit" hidden>
           <div class="field">
             <span class="lbl">名称</span>
             <input id="s-name" spellcheck="false" placeholder="给自己看的名字" />
           </div>
           <div class="field">
-            <span class="lbl">协议</span>
-            <select id="s-protocol">
-              <option value="openai">OpenAI 兼容</option>
-              <option value="anthropic">Anthropic</option>
-              <option value="gemini">Gemini</option>
-            </select>
+            <span class="lbl">接口地址</span>
+            <input id="s-base" spellcheck="false" placeholder="https://api.openai.com/v1" />
           </div>
-        </div>
-        <div class="field">
-          <span class="lbl">接口地址</span>
-          <input id="s-base" spellcheck="false" placeholder="https://api.openai.com/v1" />
-        </div>
-        <div class="field">
-          <span class="lbl">模型</span>
-          <div class="row">
-            <input id="s-model" list="model-list" spellcheck="false" autocomplete="off" placeholder="gpt-4o-mini" />
-            <button id="s-models" class="link">拉取模型</button>
+          <div class="field">
+            <span class="lbl">模型</span>
+            <div class="row">
+              <input id="s-model" list="model-list" spellcheck="false" autocomplete="off" placeholder="gpt-4o-mini" />
+              <button id="s-models" class="link" type="button">拉取</button>
+            </div>
+            <datalist id="model-list"></datalist>
+            <span class="muted" id="model-hint"></span>
           </div>
-          <datalist id="model-list"></datalist>
-        </div>
-        <div class="field">
-          <span class="lbl">API Key <span class="muted" id="key-state"></span></span>
-          <input id="s-key" type="password" spellcheck="false" placeholder="留空则不修改" />
-        </div>
-        <div class="row">
-          <button id="test">测试连接</button>
-          <span id="test-state" class="muted"></span>
+          <div class="field">
+            <span class="lbl">API Key <span class="muted" id="key-state"></span></span>
+            <input id="s-key" type="password" spellcheck="false" placeholder="留空则不修改" />
+          </div>
+          <div class="proto-line" id="proto-line">协议：OpenAI 兼容（自动识别）</div>
+          <details class="adv">
+            <summary>高级</summary>
+            <div class="field">
+              <span class="lbl">协议（默认按接口地址自动识别）</span>
+              <select id="s-protocol">
+                <option value="openai">OpenAI 兼容</option>
+                <option value="anthropic">Anthropic</option>
+                <option value="gemini">Gemini</option>
+              </select>
+            </div>
+          </details>
         </div>
       </div>
       <div class="hint">
-        <button id="s-del" class="link">删除此服务商</button>
+        <span id="test-state" class="muted"></span>
         <span class="spacer"></span>
-        <button id="save">保存</button>
         <button id="back" class="link">返回</button>
+        <button id="save">保存并测试</button>
       </div>
     </main>
 
