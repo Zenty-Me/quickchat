@@ -10,6 +10,7 @@ use protocol::{Delta, Protocol};
 
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tauri::ipc::Channel;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -421,6 +422,203 @@ fn snippet(text: &str) -> String {
     text.chars().take(300).collect()
 }
 
+const UPDATE_LATEST: &str = "https://api.github.com/repos/Zenty-Me/quickchat/releases/latest";
+const UPDATE_TMP: &str = "quickchat.update.exe";
+const UPDATE_OLD: &str = "quickchat.old.exe";
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct UpdateInfo {
+    pub version: String,
+    pub url: String,
+    pub digest: String,
+    pub size: u64,
+    pub notes: String,
+}
+
+/// 从 GitHub release JSON 取更新信息；只认 .exe asset，优先第一个
+fn parse_release(raw: &str) -> Result<UpdateInfo, String> {
+    let v: serde_json::Value =
+        serde_json::from_str(raw).map_err(|_| "更新服务返回的不是 JSON".to_string())?;
+    let version = v["tag_name"]
+        .as_str()
+        .ok_or("更新信息缺少版本号")?
+        .trim_start_matches('v')
+        .to_string();
+    let notes: String = v["body"]
+        .as_str()
+        .unwrap_or_default()
+        .chars()
+        .take(4000)
+        .collect();
+    let asset = v["assets"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|a| {
+            a["name"]
+                .as_str()
+                .map(|n| n.to_ascii_lowercase().ends_with(".exe"))
+                .unwrap_or(false)
+        })
+        .ok_or("该版本没有可下载的 exe")?;
+    let url = asset["browser_download_url"]
+        .as_str()
+        .ok_or("更新信息缺少下载地址")?;
+    Ok(UpdateInfo {
+        version,
+        url: url.to_string(),
+        digest: asset["digest"].as_str().unwrap_or_default().to_string(),
+        size: asset["size"].as_u64().unwrap_or(0),
+        notes,
+    })
+}
+
+/// 远端版本是否更新；任一侧不是合法 semver 都按「不是新版」处理
+fn is_newer(latest: &str, current: &str) -> bool {
+    match (
+        semver::Version::parse(latest),
+        semver::Version::parse(current),
+    ) {
+        (Ok(l), Ok(c)) => l > c,
+        _ => false,
+    }
+}
+
+fn hex_of(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+// 流式下载用的是增量 hasher，整串摘要只在测试里用
+#[cfg(test)]
+fn sha256_hex(bytes: &[u8]) -> String {
+    hex_of(Sha256::digest(bytes).as_slice())
+}
+
+/// digest 形如 "sha256:<hex>"；空字符串表示发布方没提供，跳过校验
+fn digest_ok(digest: &str, hex: &str) -> bool {
+    match digest.strip_prefix("sha256:") {
+        Some(expected) => expected.eq_ignore_ascii_case(hex),
+        None => digest.is_empty(),
+    }
+}
+
+async fn fetch_latest(current: &str) -> Result<Option<UpdateInfo>, String> {
+    let resp = reqwest::Client::new()
+        .get(UPDATE_LATEST)
+        .header("User-Agent", format!("quickchat/{current}"))
+        .header("Accept", "application/vnd.github+json")
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .map_err(|_| "无法连接 GitHub 检查更新".to_string())?;
+    let status = resp.status().as_u16();
+    if !(200..300).contains(&status) {
+        return Err(format!("检查更新失败 · HTTP {status}"));
+    }
+    let text = resp.text().await.unwrap_or_default();
+    let info = parse_release(&text)?;
+    Ok(if is_newer(&info.version, current) {
+        Some(info)
+    } else {
+        None
+    })
+}
+
+/// 边下边算 SHA-256；失败不留半截文件
+async fn download_verified(info: &UpdateInfo, dest: &std::path::Path) -> Result<(), String> {
+    let result = download_to(info, dest).await;
+    if result.is_err() {
+        let _ = std::fs::remove_file(dest);
+    }
+    result
+}
+
+async fn download_to(info: &UpdateInfo, dest: &std::path::Path) -> Result<(), String> {
+    let resp = reqwest::Client::new()
+        .get(&info.url)
+        .header("User-Agent", "quickchat")
+        .timeout(Duration::from_secs(120))
+        .send()
+        .await
+        .map_err(|_| "下载失败 · 无法连接下载地址".to_string())?;
+    let status = resp.status().as_u16();
+    if !(200..300).contains(&status) {
+        return Err(format!("下载失败 · HTTP {status}"));
+    }
+    let mut file = std::fs::File::create(dest).map_err(|_| {
+        format!("无法写入 {} · 可能没有该目录的写入权限", dest.display())
+    })?;
+    let mut hasher = Sha256::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| "下载中断".to_string())?;
+        hasher.update(&chunk);
+        std::io::Write::write_all(&mut file, &chunk).map_err(|_| {
+            format!("写入 {} 失败 · 磁盘空间不足或没有写入权限", dest.display())
+        })?;
+    }
+    if !digest_ok(&info.digest, &hex_of(hasher.finalize().as_slice())) {
+        return Err("下载的文件校验失败".to_string());
+    }
+    Ok(())
+}
+
+/// 换掉 exe 并重启。Windows 上运行中的 exe 不能删除/覆盖，但可以改名。
+fn swap_and_restart(app: &AppHandle) -> Result<(), String> {
+    let current = std::env::current_exe().map_err(|e| format!("无法定位当前程序: {e}"))?;
+    let dir = current
+        .parent()
+        .ok_or("无法定位当前程序所在目录")?
+        .to_path_buf();
+    let tmp = dir.join(UPDATE_TMP);
+    let old = dir.join(UPDATE_OLD);
+
+    let hint = "可能没有该目录的写入权限（放在 Program Files 下请改用用户目录或管理员运行）";
+    let _ = std::fs::remove_file(&old);
+    std::fs::rename(&current, &old).map_err(|e| format!("无法重命名当前程序 · {hint}: {e}"))?;
+    if let Err(e) = std::fs::rename(&tmp, &current) {
+        let _ = std::fs::rename(&old, &current);
+        return Err(format!("无法替换为新版本 · {hint}: {e}"));
+    }
+    if let Err(e) = std::process::Command::new(&current).spawn() {
+        let _ = std::fs::rename(&current, &tmp);
+        let _ = std::fs::rename(&old, &current);
+        return Err(format!("新版本启动失败: {e}"));
+    }
+    app.exit(0);
+    Ok(())
+}
+
+/// 启动时清掉上次自更新留下的旧 exe
+fn clean_stale_exe() {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let _ = std::fs::remove_file(dir.join(UPDATE_OLD));
+        }
+    }
+}
+
+#[tauri::command]
+async fn app_version(app: AppHandle) -> String {
+    app.package_info().version.to_string()
+}
+
+#[tauri::command]
+async fn check_update(app: AppHandle) -> Result<Option<UpdateInfo>, String> {
+    fetch_latest(&app.package_info().version.to_string()).await
+}
+
+#[tauri::command]
+async fn install_update(app: AppHandle, info: UpdateInfo) -> Result<(), String> {
+    let current = std::env::current_exe().map_err(|e| format!("无法定位当前程序: {e}"))?;
+    let dir = current
+        .parent()
+        .ok_or("无法定位当前程序所在目录")?
+        .to_path_buf();
+    download_verified(&info, &dir.join(UPDATE_TMP)).await?;
+    swap_and_restart(&app)
+}
+
 // shortcut: 只取第一页，模型数超过一页上限（Gemini 默认 50）时列表不全，需要时再加分页
 async fn fetch_models(p: &Provider, key: &str) -> Result<Vec<String>, String> {
     let url = protocol::models_endpoint(p.protocol, &p.base_url);
@@ -618,7 +816,10 @@ pub fn run() {
             list_models,
             test_connection,
             get_sessions,
-            save_sessions
+            save_sessions,
+            app_version,
+            check_update,
+            install_update
         ])
         .setup(|app| {
             let handle = app.handle().clone();
@@ -656,6 +857,7 @@ pub fn run() {
             let autostart_on = app.autolaunch().is_enabled().unwrap_or(false);
             let show = MenuItem::with_id(app, "show", "显示", true, None::<&str>)?;
             let settings = MenuItem::with_id(app, "settings", "设置", true, None::<&str>)?;
+            let update = MenuItem::with_id(app, "update", "检查更新", true, None::<&str>)?;
             let auto = CheckMenuItem::with_id(app, "auto", "开机自启", true, autostart_on, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
             let menu = Menu::with_items(
@@ -663,6 +865,7 @@ pub fn run() {
                 &[
                     &show,
                     &settings,
+                    &update,
                     &PredefinedMenuItem::separator(app)?,
                     &auto,
                     &PredefinedMenuItem::separator(app)?,
@@ -687,6 +890,13 @@ pub fn run() {
                         let on = launcher.is_enabled().unwrap_or(false);
                         let _ = if on { launcher.disable() } else { launcher.enable() };
                     }
+                    "update" => {
+                        if let Some(win) = app.get_webview_window("main") {
+                            let _ = win.show();
+                            let _ = win.set_focus();
+                        }
+                        let _ = app.emit("update-check", ());
+                    }
                     "quit" => app.exit(0),
                     _ => {}
                 })
@@ -703,7 +913,20 @@ pub fn run() {
             if let Some(icon) = app.default_window_icon() {
                 tray = tray.icon(icon.clone());
             }
-            tray.build(app)?;
+            let tray = tray.build(app)?;
+
+            // 后台静默检查：有新版本只改托盘，不打扰正在提问
+            let win = handle.clone();
+            std::thread::spawn(move || {
+                clean_stale_exe();
+                let current = win.package_info().version.to_string();
+                let found = tauri::async_runtime::block_on(fetch_latest(&current));
+                if let Ok(Some(info)) = found {
+                    let _ = update.set_text(format!("有新版本 v{}", info.version));
+                    let _ = tray.set_tooltip(Some(format!("quickchat · 有新版本 v{}", info.version)));
+                    let _ = win.emit("update-available", &info);
+                }
+            });
             Ok(())
         })
         .run(tauri::generate_context!())
@@ -717,7 +940,8 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        normalize_sessions, parse_config, parse_sessions, Protocol, Session, SessionFile, Turn,
+        digest_ok, is_newer, normalize_sessions, parse_config, parse_release, parse_sessions,
+        sha256_hex, Protocol, Session, SessionFile, Turn,
     };
 
     fn session(id: &str) -> Session {
@@ -852,5 +1076,61 @@ mod tests {
         let file = normalize_sessions(parse_sessions(raw).unwrap());
         assert!(file.sessions.is_empty());
         assert!(file.active.is_empty());
+    }
+
+    #[test]
+    fn parses_release_json_and_skips_non_exe_assets() {
+        let raw = r#"{
+            "tag_name": "v0.2.0",
+            "body": "修了些东西",
+            "assets": [
+                {"name": "quickchat_0.2.0_x64-setup.msi", "browser_download_url": "https://x/a.msi", "size": 11},
+                {"name": "quickchat_0.2.0_x64.exe", "browser_download_url": "https://x/a.exe", "digest": "sha256:abc", "size": 4400123}
+            ]
+        }"#;
+        let info = parse_release(raw).unwrap();
+        assert_eq!(info.version, "0.2.0");
+        assert_eq!(info.url, "https://x/a.exe");
+        assert_eq!(info.digest, "sha256:abc");
+        assert_eq!(info.size, 4400123);
+        assert_eq!(info.notes, "修了些东西");
+    }
+
+    #[test]
+    fn release_json_without_exe_asset_is_error() {
+        let raw = r#"{"tag_name":"v0.2.0","assets":[{"name":"a.msi"}]}"#;
+        assert!(parse_release(raw).is_err());
+        assert!(parse_release("not json").is_err());
+        assert!(parse_release(r#"{"assets":[]}"#).is_err());
+    }
+
+    #[test]
+    fn compares_versions_by_semver() {
+        assert!(is_newer("0.2.0", "0.1.0"));
+        assert!(!is_newer("0.2.0", "0.2.0"));
+        assert!(is_newer("0.10.0", "0.9.0"));
+        assert!(!is_newer("0.9.0", "0.10.0"));
+        assert!(!is_newer("", "0.1.0"));
+        assert!(!is_newer("0.2.0", ""));
+    }
+
+    #[test]
+    fn compares_sha256_digest() {
+        assert_eq!(
+            sha256_hex(b"quickchat"),
+            "ebf05b0c850773a6e1475226439972d741b56835d3adcec42c9c75272b4132fa"
+        );
+        assert!(digest_ok(
+            "sha256:EBF05B0C850773A6E1475226439972D741B56835D3ADCEC42C9C75272B4132FA",
+            "ebf05b0c850773a6e1475226439972d741b56835d3adcec42c9c75272b4132fa"
+        ));
+        assert!(digest_ok(
+            "",
+            "ebf05b0c850773a6e1475226439972d741b56835d3adcec42c9c75272b4132fa"
+        ));
+        assert!(!digest_ok(
+            "sha256:00",
+            "ebf05b0c850773a6e1475226439972d741b56835d3adcec42c9c75272b4132fa"
+        ));
     }
 }

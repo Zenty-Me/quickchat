@@ -441,6 +441,16 @@ button:disabled { opacity: 0.45; cursor: default; }
 #test-state.ok { color: #5ad19a; }
 #test-state.err { color: #ff7a6b; }
 
+.ver-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+}
+
+#update-state.ok { color: #5ad19a; }
+#update-state.err { color: #ff7a6b; }
+
 .muted { color: var(--muted); font-size: 11px; }
 
 ::-webkit-scrollbar { width: 8px; }

@@ -361,6 +361,62 @@ function setTestState(text, kind) {
   el.textContent = text;
 }
 
+// ---------- 更新 ----------
+
+// 启动静默检查发现的新版放在这里，等用户打开设置页时再呈现
+let updateInfo = null;
+
+function setUpdateState(text, kind) {
+  const el = $("update-state");
+  el.className = kind || "muted";
+  el.textContent = text;
+}
+
+const fmtSize = (n) => ((Number(n) || 0) / 1048576).toFixed(1) + " MB";
+
+function renderUpdate(info) {
+  updateInfo = info;
+  setUpdateState(`发现 v${info.version}，${fmtSize(info.size)}，`, "ok");
+  const btn = $("do-update");
+  btn.textContent = "下载并重启";
+  btn.hidden = false;
+}
+
+// 用按钮的 disabled 兼作重入锁：所有分支都在 finally 里复位
+async function checkForUpdate() {
+  const btn = $("check-update");
+  if (btn.disabled) return;
+  btn.textContent = "检查中…";
+  btn.disabled = true;
+  $("do-update").hidden = true;
+  updateInfo = null;
+  try {
+    const info = await invoke("check_update");
+    if (info) renderUpdate(info);
+    else setUpdateState("已是最新版本", "ok");
+  } catch (e) {
+    setUpdateState(cut(String(e), 60), "err");
+  } finally {
+    btn.textContent = "检查更新";
+    btn.disabled = false;
+  }
+}
+
+async function installUpdate() {
+  const btn = $("do-update");
+  if (!updateInfo || btn.disabled) return;
+  btn.textContent = "下载中…";
+  btn.disabled = true;
+  try {
+    await invoke("install_update", { info: updateInfo });
+    setUpdateState("已下载，正在重启…", "ok");
+  } catch (e) {
+    setUpdateState(`更新失败：${cut(String(e), 60)}`, "err");
+    btn.textContent = "下载并重启";
+    btn.disabled = false;
+  }
+}
+
 function saveConfigNow() {
   clearTimeout(persistTimer);
   persistTimer = 0;
@@ -660,6 +716,7 @@ function showSettings() {
   askView.hidden = true;
   settingsView.hidden = false;
   openPanel(false);
+  if (updateInfo) renderUpdate(updateInfo);
   renderCards();
   if (editId) openEdit(editId);
   else if (activeProvider()) openEdit(config.active);
@@ -697,6 +754,16 @@ $("close").onclick = () => {
 };
 $("settings-btn").onclick = showSettings;
 $("back").onclick = () => leaveSettings();
+$("check-update").onclick = checkForUpdate;
+$("do-update").onclick = installUpdate;
+
+invoke("app_version")
+  .then((v) => {
+    $("app-version").textContent = `当前版本 v${v}`;
+  })
+  .catch(() => {
+    $("app-version").textContent = "当前版本未知";
+  });
 
 $("copy").onclick = () => {
   copyText(lastAnswer);
@@ -754,6 +821,19 @@ listen("prefill", (event) => {
 
 listen("goto-settings", () => {
   showSettings();
+});
+
+listen("update-check", () => {
+  showSettings();
+  checkForUpdate();
+});
+
+// 静默发现新版时不打断当前提问，只在设置页可见时直接渲染
+listen("update-available", (event) => {
+  const info = event.payload;
+  if (!info || !info.version) return;
+  if (settingsView.hidden) updateInfo = info;
+  else renderUpdate(info);
 });
 
 loadConfig();
