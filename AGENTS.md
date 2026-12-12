@@ -49,7 +49,7 @@
 ## 运行与验证
 
 - 构建：`cd src-tauri && cargo build --release` → `src-tauri\target\release\quickchat.exe`。
-- 测试：`cd src-tauri && cargo test`（当前 23 个用例）。改动 `protocol.rs` 或 `parse_config`/`normalize`/`normalize_sessions`/`parse_release`/`is_newer` 必须跑。
+- 测试：`cd src-tauri && cargo test`（当前 24 个用例）。改动 `protocol.rs` 或 `parse_config`/`normalize`/`normalize_sessions`/`parse_release`/`is_newer` 必须跑。
 - 前端语法检查：`node --input-type=module --check < ui/app.js`（`presets.js` 同理）。
 - 本机未装 `cargo tauri`；改前端无需额外构建步骤，但 UI 只能靠实际运行 exe 验证（无自动化 UI 测试），交付时说明验证到哪一步。可用 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS='--remote-debugging-port=9222'` 启动 exe，再用 CDP 在真实 WebView 里点击与截图，比 Win32 模拟点击可靠。
 
