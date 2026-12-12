@@ -533,11 +533,20 @@ async fn download_verified(info: &UpdateInfo, dest: &std::path::Path) -> Result<
     result
 }
 
+/// 下载迟于这个速度就视为卡死；按 4 KB/s 估，小包最少给 2 分钟。
+fn download_timeout(size: u64) -> Duration {
+    Duration::from_secs(120).max(Duration::from_secs(size / 4096))
+}
+
 async fn download_to(info: &UpdateInfo, dest: &std::path::Path) -> Result<(), String> {
-    let resp = reqwest::Client::new()
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(download_timeout(info.size))
+        .build()
+        .map_err(|_| "下载失败 · 无法初始化网络".to_string())?;
+    let resp = client
         .get(&info.url)
         .header("User-Agent", "quickchat")
-        .timeout(Duration::from_secs(120))
         .send()
         .await
         .map_err(|_| "下载失败 · 无法连接下载地址".to_string())?;
@@ -939,9 +948,10 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
     use super::{
-        digest_ok, is_newer, normalize_sessions, parse_config, parse_release, parse_sessions,
-        sha256_hex, Protocol, Session, SessionFile, Turn,
+        digest_ok, download_timeout, is_newer, normalize_sessions, parse_config, parse_release,
+        parse_sessions, sha256_hex, Protocol, Session, SessionFile, Turn,
     };
 
     fn session(id: &str) -> Session {
@@ -1112,6 +1122,12 @@ mod tests {
         assert!(!is_newer("0.9.0", "0.10.0"));
         assert!(!is_newer("", "0.1.0"));
         assert!(!is_newer("0.2.0", ""));
+    }
+
+    #[test]
+    fn download_timeout_scales_with_size() {
+        assert_eq!(download_timeout(0), Duration::from_secs(120));
+        assert_eq!(download_timeout(4306432), Duration::from_secs(1051));
     }
 
     #[test]

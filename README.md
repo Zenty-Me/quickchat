@@ -25,16 +25,20 @@ OpenAI 兼容这一栏能覆盖通义千问、DeepSeek、Kimi、智谱、Silicon
 
 ## 快速开始
 
-系统要求：Windows 10/11（需要 WebView2 运行时，Win11 自带）、Rust 1.77+ 和 MSVC 工具链。
+系统要求：Windows 10/11（需要 WebView2 运行时，Win11 自带）
 
-```powershell
+直接下最新版 `quickchat.exe` 放到一个单独的空文件夹里（放在单独目录，别直接丢桌面），双击运行。不用安装，没有安装程序。
+
+从源码构建需要 Rust 1.77+ 和 MSVC 工具链：
+
+```
 git clone https://github.com/Zenty-Me/quickchat.git
 cd quickchat\src-tauri
 cargo build --release
 # 产物：src-tauri\target\release\quickchat.exe
 ```
 
-首次运行窗口会停在设置页，填服务商、地址、模型、Key 后保存即可。也可以直接双击 exe 后按热键唤出。
+首次运行窗口会停在设置页，填服务商、地址、模型、Key 后保存即可。
 
 ## 使用
 
@@ -49,7 +53,7 @@ cargo build --release
 
 启动时后台静默查一次 GitHub 最新 release（不打扰当前提问）；有新版本会把托盘菜单改成「有新版本 vX.Y.Z」并改 tooltip，点它或设置页底部的「检查更新」可看详情、下载并重启。也可以从托盘菜单直接点「检查更新」。
 
-下载后按 GitHub 提供的 SHA-256 校验，通过才替换：旧 exe 改名为 `quickchat.old.exe` → 写入新文件 → 启动新进程并退出，下次启动自动删掉 `.old.exe`。校验失败不落地，替换失败自动回滚。
+下载后按 GitHub 提供的 SHA-256 校验，通过才替换：旧 exe 改名为 `quickchat.old.exe` → 写入新文件 → 启动新进程并退出，下次启动自动删掉 `.old.exe`。校验失败不落地，替换失败自动回滚。发版时 asset 名固定为 `quickchat.exe`。
 
 - exe 放在 `Program Files` 这类需管理员权限的目录时替换会失败，会提示原因；建议放在用户目录
 - exe 无代码签名，首次运行会被 SmartScreen 报「未知发布者」
