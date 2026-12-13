@@ -27,7 +27,7 @@
       <section id="thread"></section>
       <button id="jump" class="icon" title="回到底部" hidden>↓</button>
       <div class="composer">
-        <textarea id="q" rows="2" placeholder="问点什么… (粘贴或复制一段文本后按热键会自动带入)" autofocus></textarea>
+        <textarea id="q" rows="2" placeholder="问点什么…" autofocus></textarea>
         <div class="hint">
           <span id="status">Enter 发送 · Shift+Enter 换行 · Esc 隐藏</span>
           <span class="spacer"></span>
@@ -100,14 +100,30 @@
 
           <section class="pane" data-pane="hotkey" hidden>
             <div class="pane-title">快捷键</div>
-            <p class="pane-desc">按一次全局热键唤起或隐藏窗口，在别的程序里也能用。</p>
+            <p class="pane-desc">全局热键在别的程序里也能用；后两组只在 quickchat 窗口打开时生效。录完点「保存」。</p>
             <div class="field">
-              <span class="lbl">全局热键</span>
+              <span class="lbl">唤出 / 隐藏（全局）</span>
               <div class="row">
-                <input id="hotkey-input" readonly spellcheck="false" placeholder="Ctrl+Shift+Space" />
+                <input id="hotkey-input" class="hk-input" readonly spellcheck="false" placeholder="Ctrl+Shift+Space" />
                 <button id="hotkey-record" type="button">录制</button>
-                <button id="hotkey-save" class="link" type="button">保存</button>
               </div>
+            </div>
+            <div class="field">
+              <span class="lbl">新建会话（仅窗口内）</span>
+              <div class="row">
+                <input id="newkey-input" class="hk-input" readonly spellcheck="false" placeholder="Ctrl+N" />
+                <button id="newkey-record" type="button">录制</button>
+              </div>
+            </div>
+            <div class="field">
+              <span class="lbl">钉住窗口（仅窗口内）</span>
+              <div class="row">
+                <input id="pinkey-input" class="hk-input" readonly spellcheck="false" placeholder="Ctrl+Shift+P" />
+                <button id="pinkey-record" type="button">录制</button>
+              </div>
+            </div>
+            <div class="row">
+              <button id="hotkey-save" type="button">保存</button>
               <span class="muted" id="hotkey-hint"></span>
             </div>
           </section>

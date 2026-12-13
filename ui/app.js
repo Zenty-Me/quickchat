@@ -10,7 +10,7 @@ const statusEl = $("status");
 const askView = $("ask");
 const settingsView = $("settings");
 
-let config = { hotkey: "", active: "", providers: [] };
+let config = { hotkey: "", new_hotkey: "Ctrl+N", pin_hotkey: "Ctrl+Shift+P", active: "", providers: [] };
 let sessionFile = { active: "", sessions: [] };
 let streaming = false;
 let streamTarget = null; // 流式回答记回发起时那个会话
@@ -140,15 +140,14 @@ function applySession() {
   if (s.messages.length) threadEl.scrollTop = threadEl.scrollHeight;
 }
 
-function resetView() {
-  clearThread();
-  statusEl.textContent = "Enter 发送 · Shift+Enter 换行 · Esc 隐藏";
+function idleStatus() {
+  return `Enter 发送 · Shift+Enter 换行 · Esc 隐藏 · ${config.new_hotkey} 新建 · ${config.pin_hotkey} 钉住`;
 }
 
 function setBusy(busy) {
   streaming = busy;
   $("stop").hidden = !busy;
-  statusEl.textContent = busy ? "生成中…" : "Enter 发送 · Shift+Enter 换行 · Esc 隐藏";
+  statusEl.textContent = busy ? "生成中…" : idleStatus();
 }
 
 // ---------- 会话 ----------
@@ -223,6 +222,9 @@ function switchSession(id) {
 }
 
 function createSession() {
+  // 当前会话还是空的就只清草稿，避免连按新建堆出一串空会话
+  const cur = curSession();
+  if (cur && !cur.messages.length) return applySession();
   const s = newSessionObj();
   sessionFile.sessions.unshift(s);
   sessionFile.active = s.id;
@@ -781,8 +783,14 @@ $("save").onclick = async () => {
 let appVersion = ""; // app_version 只读一次，更新页与关于页共用
 let windowPaneLoaded = false;
 let aboutPaneLoaded = false;
-let recordingHotkey = false;
-let recordedHotkey = "";
+// 三组快捷键共用一套录制/保存流程：字段 id → 输入框 / 录制按钮 / config 键
+const HOTKEY_FIELDS = {
+  hotkey: { input: "hotkey-input", record: "hotkey-record", key: "hotkey" },
+  newkey: { input: "newkey-input", record: "newkey-record", key: "new_hotkey" },
+  pinkey: { input: "pinkey-input", record: "pinkey-record", key: "pin_hotkey" },
+};
+let recordingField = null; // 正在录制的字段，null 表示空闲
+const recorded = { hotkey: "", newkey: "", pinkey: "" }; // 录到但尚未保存的值
 
 function showPane(name) {
   for (const b of document.querySelectorAll(".snav-btn"))
@@ -790,7 +798,7 @@ function showPane(name) {
   for (const p of document.querySelectorAll("#settings .pane")) p.hidden = p.dataset.pane !== name;
   $("settings-hint").hidden = name !== "providers";
   document.querySelector(".panes").scrollTop = 0;
-  if (recordingHotkey && name !== "hotkey") stopRecording();
+  if (recordingField && name !== "hotkey") stopRecording();
   if (name === "window" && !windowPaneLoaded) renderWindowPane();
   if (name === "about") renderAboutPane();
 }
@@ -802,7 +810,9 @@ function setHotkeyHint(text, kind) {
 }
 
 function renderHotkey() {
-  if (!recordingHotkey) $("hotkey-input").value = config.hotkey || "";
+  for (const [field, d] of Object.entries(HOTKEY_FIELDS)) {
+    if (recordingField !== field) $(d.input).value = config[d.key] || "";
+  }
   setHotkeyHint("");
   $("about-hotkey").textContent = config.hotkey || "未设置";
 }
@@ -826,44 +836,65 @@ function hotkeyFromEvent(e) {
   return [...mods, key].join("+");
 }
 
-function stopRecording() {
-  recordingHotkey = false;
-  $("hotkey-input").classList.remove("recording");
-  $("hotkey-record").textContent = "录制";
-  $("hotkey-input").value = recordedHotkey || config.hotkey || "";
+// 把 hotkeyFromEvent 格式的串（"Ctrl+Shift+P"）和当前按键比对；多按了修饰键不算命中
+function matchesHotkey(e, hk) {
+  const parts = String(hk || "").split("+");
+  const key = parts.pop();
+  if (!key) return false;
+  const has = (names) => parts.some((m) => names.includes(m.toLowerCase()));
+  if (e.ctrlKey !== has(["ctrl", "control"])) return false;
+  if (e.altKey !== has(["alt"])) return false;
+  if (e.shiftKey !== has(["shift"])) return false;
+  if (e.metaKey !== has(["super", "meta", "win", "cmd"])) return false;
+  const norm = (k) => (k === " " ? "Space" : k === "Esc" ? "Escape" : k.length === 1 ? k.toUpperCase() : k);
+  return norm(e.key) === norm(key);
 }
 
-function startRecording() {
-  recordingHotkey = true;
-  recordedHotkey = "";
-  $("hotkey-input").value = "请按下组合键…";
-  $("hotkey-input").classList.add("recording");
-  $("hotkey-record").textContent = "取消";
+function stopRecording() {
+  const field = recordingField;
+  if (!field) return;
+  recordingField = null;
+  const d = HOTKEY_FIELDS[field];
+  $(d.input).classList.remove("recording");
+  $(d.record).textContent = "录制";
+  $(d.input).value = config[d.key] || "";
+  setHotkeyHint("");
+}
+
+function startRecording(field) {
+  recorded[field] = "";
+  recordingField = field;
+  const d = HOTKEY_FIELDS[field];
+  $(d.input).value = "请按下组合键…";
+  $(d.input).classList.add("recording");
+  $(d.record).textContent = "取消";
   setHotkeyHint("按 Esc 取消录制", "muted");
 }
 
-$("hotkey-record").onclick = () => {
-  if (recordingHotkey) {
+for (const [field, d] of Object.entries(HOTKEY_FIELDS)) {
+  $(d.record).onclick = () => {
+    if (recordingField === field) return stopRecording();
     stopRecording();
-    setHotkeyHint("");
-  } else startRecording();
-};
+    startRecording(field);
+  };
+}
 
 // 捕获阶段才抢得到 Ctrl+Shift+Space：默认处理器里 Electron/WebView 会先吃掉
 window.addEventListener(
   "keydown",
   (e) => {
-    if (!recordingHotkey) return;
+    if (!recordingField) return;
     e.preventDefault();
     e.stopPropagation();
     if (e.key === "Escape") return stopRecording();
     const hk = hotkeyFromEvent(e);
     if (!hk) return; // 只按了修饰键，继续等主键
-    recordedHotkey = hk;
-    recordingHotkey = false;
-    $("hotkey-input").value = hk;
-    $("hotkey-input").classList.remove("recording");
-    $("hotkey-record").textContent = "录制";
+    const d = HOTKEY_FIELDS[recordingField];
+    recorded[recordingField] = hk;
+    recordingField = null;
+    $(d.input).value = hk;
+    $(d.input).classList.remove("recording");
+    $(d.record).textContent = "录制";
     setHotkeyHint("点保存生效", "muted");
   },
   true,
@@ -871,20 +902,27 @@ window.addEventListener(
 
 // 录制时上面的捕获监听已 stopPropagation，全局 Esc 隐藏窗口不会跟着触发
 $("hotkey-save").onclick = async () => {
-  if (recordingHotkey) return setHotkeyHint("先按下组合键再保存", "muted");
-  const hotkey = recordedHotkey || $("hotkey-input").value.trim();
-  if (!hotkey) return setHotkeyHint("请先录制一组组合键", "muted");
-  if (hotkey === config.hotkey) return setHotkeyHint("与当前热键相同", "muted");
+  if (recordingField) return setHotkeyHint("先按下组合键再保存", "muted");
+  const next = {};
+  for (const [field, d] of Object.entries(HOTKEY_FIELDS)) {
+    next[d.key] = recorded[field] || $(d.input).value.trim() || config[d.key] || "";
+  }
+  if (!next.hotkey) return setHotkeyHint("请先录制全局热键", "muted");
+  const all = [next.hotkey, next.new_hotkey, next.pin_hotkey];
+  if (new Set(all).size < all.length) return setHotkeyHint("三组快捷键不能相同", "err");
+  const globalChanged = next.hotkey !== config.hotkey;
+  const inAppChanged = next.new_hotkey !== config.new_hotkey || next.pin_hotkey !== config.pin_hotkey;
+  if (!globalChanged && !inAppChanged) return setHotkeyHint("没有改动", "muted");
   const btn = $("hotkey-save");
   btn.disabled = true;
   try {
-    const saved = await invoke("set_hotkey", { hotkey });
-    config.hotkey = saved || hotkey;
-    // 不同步 config 的话下一次 set_config 会把旧热键写回去覆盖
-    scheduleSaveConfig();
-    recordedHotkey = "";
-    $("hotkey-input").value = config.hotkey;
-    $("about-hotkey").textContent = config.hotkey;
+    if (globalChanged) next.hotkey = (await invoke("set_hotkey", { hotkey: next.hotkey })) || next.hotkey;
+    Object.assign(config, next);
+    // 不同步 config 的话下一次 set_config 会把旧值写回去覆盖
+    await saveConfigNow();
+    for (const f of Object.keys(recorded)) recorded[f] = "";
+    renderHotkey();
+    if (!streaming) statusEl.textContent = idleStatus();
     setHotkeyHint("已生效，无需重启", "ok");
   } catch (e) {
     setHotkeyHint(String(e), "err");
@@ -985,6 +1023,7 @@ function showAsk() {
 async function loadConfig() {
   try {
     config = await invoke("get_config");
+    if (!streaming) statusEl.textContent = idleStatus();
   } catch (e) {
     statusEl.textContent = "读取配置失败";
     return;
@@ -1025,12 +1064,13 @@ function paintPin() {
   b.textContent = pinned ? "📌" : "📍";
 }
 
-$("pin").onclick = () => {
+function togglePin() {
   pinned = !pinned;
   paintPin();
   invoke("set_pinned", { pinned }).catch(() => {});
   statusEl.textContent = pinned ? "已钉住：切走窗口也不消失" : "已取消钉住";
-};
+}
+$("pin").onclick = togglePin;
 
 $("jump").onclick = () => scrollDown(true);
 
@@ -1055,22 +1095,20 @@ qEl.addEventListener("input", () => {
 });
 
 document.addEventListener("keydown", (e) => {
+  if (matchesHotkey(e, config.pin_hotkey)) {
+    e.preventDefault();
+    return togglePin();
+  }
+  if (matchesHotkey(e, config.new_hotkey)) {
+    e.preventDefault();
+    if (!settingsView.hidden) leaveSettings();
+    return createSession();
+  }
   if (e.key === "Escape") {
     e.preventDefault();
     if (!$("sess-panel").hidden) return openPanel(false);
     invoke("hide_window");
   }
-});
-
-listen("prefill", (event) => {
-  const text = event.payload;
-  // 没有可带入的文本就留在上次的视图（设置页不会被强行踢回问答页）
-  if (typeof text !== "string" || !text.trim()) return;
-  showAsk();
-  qEl.value = text.trim();
-  qEl.style.height = "auto";
-  qEl.style.height = Math.min(qEl.scrollHeight, 150) + "px";
-  qEl.focus();
 });
 
 listen("goto-settings", () => {

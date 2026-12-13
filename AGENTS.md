@@ -4,17 +4,18 @@
 
 ## 定位
 
-一个「不想打断当前工作」的即时问答小工具：按热键（默认 `Ctrl+Shift+Space`，可在设置里改）弹出悬浮窗，剪贴板里的文本自动带入，回车即问，答案流式显示，Esc 或点到别处就消失。常驻托盘，不是需要专门打开的聊天应用。
+一个「不想打断当前工作」的即时问答小工具：按热键（默认 `Ctrl+Shift+Space`，可在设置里改）弹出悬浮窗，回车即问，答案流式显示，Esc 或点到别处就消失。常驻托盘，不是需要专门打开的聊天应用。
 
 目标按优先级：
 
-1. **唤出与提问零成本** — 热键唤起、剪贴板自动带入（≤4000 字）、Enter 发送。
+1. **唤出与提问零成本** — 热键唤起、Enter 发送。
 2. **不干扰正在做的事** — 无边框置顶、失焦自动隐藏、`skipTaskbar`、托盘兜底；用完即消失。
 3. **单文件、无依赖负担** — 约 4 MB 单 exe（`bundle.active = false`），不写注册表。
 
 **已具备的能力**：
 
 - **会话管理**：多会话、可切换、可改名删除、跨启动保留。数据在 `%APPDATA%\com.quickchat.app\sessions.json`（`SessionFile { active, sessions }` / `Session { id, title, updated_at, messages }`），Rust 侧只读写落盘，状态在前端（`ui/app.js` 的 `sessionFile`）。`ask` 的上下文由当前会话 `messages` 派生，仍截断为最后 6 条。
+- **钉住、视图记忆与窗口内快捷键**：顶栏 📍 或 `pin_hotkey`（默认 `Ctrl+Shift+P`）钉住后失焦不隐藏（`UiState.pinned`，落盘 `config.pinned`）；设置页打开期间同样不自动隐藏（`UiState.settings`，由前端 `set_view` 同步）；热键唤起回到上次所在视图。`new_hotkey`（默认 `Ctrl+N`）新建会话并清空未发送草稿。这两个窗口内快捷键只存 `config`（`#[serde(default)]`），不走全局注册，由前端 `matchesHotkey()` 在 `document` keydown 里匹配；设置页三组快捷键共用一套录制/保存流程（`HOTKEY_FIELDS`）。
 - **服务商配置**：`ui/presets.js` 内置 16 家服务商目录（地址、常用模型、品牌色），卡片点选即切换；接口地址自动推断协议；模型留空且有 Key 时可拉取列表。
 - **窗口可缩放、可拖动、记住位置**：`resizable: true`，最小 CSS 520×360。无边框窗口去掉 `shadow` 才能四边四角缩放（tao 在有阴影的无边框窗口上只允许拖上边缘）。顶栏用 `data-tauri-drag-region="deep"` 让整条可拖，弹出面板要标 `="false"` 防误拖；拖动依赖 `core:window:allow-start-dragging` 等权限，缺权限时 Tauri 的拖拽脚本静默失败（`drag.js` 不 catch 那个 invoke）。位置存 `%APPDATA%\com.quickchat.app\window.json`（`WindowState { x, y, w, h }`，物理像素），只在 `hide`/退出时落盘，启动时若与任何显示器无交集就放弃恢复交给 `center`。
 - **设置页**：左侧 96px 分类栏（服务商 / 快捷键 / 窗口 / 更新 / 关于）+ 右面板，`showPane()` 切 `.snav-btn.on` 与 `section.pane[hidden]`，底部「保存并测试」只在服务商分类显示。快捷键支持录制 + `set_hotkey` 免重启（`unregister_all` 后重注册，注册失败回滚旧热键，否则用户会失去唤起手段）。窗口页有开机自启（`tauri-plugin-autostart`）与重置尺寸。
@@ -61,7 +62,7 @@
 - **CSP 有两份**（`src-tauri/tauri.conf.json` 的 `app.security.csp` 与 `ui/index.html` 的 meta），改一处必须同步另一处。`style-src 'self'` 会拦 `style="..."` 内联样式，动态颜色要走 CSSOM（`el.style.background = ...`），别用属性拼字符串。
 - 配置在 `%APPDATA%\com.quickchat.app\config.json`，会话在 `sessions.json`，窗口位置在 `window.json`（三项都由 Rust 读写，前端只持内存状态）；旧格式迁移只写 `config.json.bak`，不删用户原始数据。会话/窗口文件解析失败一律退回默认值，不覆盖原文件。
 - 协议差异只写在 `protocol.rs`，`main.rs` 不按协议分支（例外：`probe_chat` 里按协议设置探测用 token 上限的一处 match）。新增协议或新增消息形态 = 扩 `Protocol` 及 `endpoint`/`build_body`/`auth`/`parse_line`/`parse_models` 分支 + 单测。
-- 前后端契约是 18 个 Tauri 命令：`get_config`、`set_config`、`key_status`、`set_key`、`hide_window`、`ask`、`list_models`、`test_connection`、`get_sessions`、`save_sessions`、`app_version`、`check_update`、`install_update`、`set_hotkey`、`get_autostart`、`set_autostart`、`reset_window`、`config_dir`；`ask` 通过 `Channel<StreamEvent>` 回传（`{"t":"Delta"|"Done"|"Error","v":...}`）。改签名或加命令要同步 `ui/app.js`。
+- 前后端契约是 21 个 Tauri 命令：`get_config`、`set_config`、`key_status`、`set_key`、`hide_window`、`ask`、`list_models`、`test_connection`、`get_sessions`、`save_sessions`、`app_version`、`check_update`、`install_update`、`set_hotkey`、`get_autostart`、`set_autostart`、`reset_window`、`config_dir`、`set_pinned`、`set_view`、`stop_ask`；`ask` 通过 `Channel<StreamEvent>` 回传（`{"t":"Delta"|"Done"|"Error","v":...}`）。改签名或加命令要同步 `ui/app.js`。
 - 已知限制：Anthropic 固定 `max_tokens: 2048`；模型列表只取第一页。属于待改进项，改动前说明方案。
 
 ## 规则补充

@@ -25,6 +25,9 @@ use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut,
 const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 const DEFAULT_MODEL: &str = "gpt-4o-mini";
 const DEFAULT_HOTKEY: &str = "Ctrl+Shift+Space";
+// 窗口内快捷键只存盘，前端自己匹配 keydown，不走全局注册
+const DEFAULT_NEW_HOTKEY: &str = "Ctrl+N";
+const DEFAULT_PIN_HOTKEY: &str = "Ctrl+Shift+P";
 const KEYRING_SERVICE: &str = "quickchat";
 const LEGACY_KEYRING_USER: &str = "api-key";
 const SYSTEM_PROMPT: &str = "用简体中文回答，简洁直接，必要时用 Markdown。";
@@ -54,6 +57,10 @@ struct Config {
     /// 钉住：失焦时不自动隐藏（设置页同样受益）
     #[serde(default)]
     pinned: bool,
+    #[serde(default = "default_new_hotkey")]
+    new_hotkey: String,
+    #[serde(default = "default_pin_hotkey")]
+    pin_hotkey: String,
 }
 
 impl Default for Config {
@@ -64,6 +71,8 @@ impl Default for Config {
             active: p.id.clone(),
             providers: vec![p],
             pinned: false,
+            new_hotkey: default_new_hotkey(),
+            pin_hotkey: default_pin_hotkey(),
         }
     }
 }
@@ -100,6 +109,14 @@ fn default_model() -> String {
 
 fn default_hotkey() -> String {
     DEFAULT_HOTKEY.to_string()
+}
+
+fn default_new_hotkey() -> String {
+    DEFAULT_NEW_HOTKEY.to_string()
+}
+
+fn default_pin_hotkey() -> String {
+    DEFAULT_PIN_HOTKEY.to_string()
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -286,6 +303,8 @@ fn parse_config(raw: &str) -> (Config, bool) {
         active: p.id.clone(),
         providers: vec![p],
         pinned: false,
+        new_hotkey: default_new_hotkey(),
+        pin_hotkey: default_pin_hotkey(),
     };
     (cfg, true)
 }
@@ -307,6 +326,12 @@ fn normalize(mut cfg: Config) -> Config {
     }
     if !cfg.providers.iter().any(|p| p.id == cfg.active) {
         cfg.active = cfg.providers[0].id.clone();
+    }
+    if cfg.new_hotkey.trim().is_empty() {
+        cfg.new_hotkey = default_new_hotkey();
+    }
+    if cfg.pin_hotkey.trim().is_empty() {
+        cfg.pin_hotkey = default_pin_hotkey();
     }
     cfg
 }
@@ -991,14 +1016,8 @@ fn toggle_main(app: &AppHandle) {
         return;
     }
 
-    let prefill = arboard::Clipboard::new()
-        .ok()
-        .and_then(|mut c| c.get_text().ok())
-        .filter(|t| !t.trim().is_empty() && t.chars().count() <= 4000);
-
     let _ = win.show();
     let _ = win.set_focus();
-    let _ = app.emit("prefill", prefill);
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -1239,6 +1258,20 @@ mod tests {
         assert!(update_err(404).contains("release"));
         assert!(update_err(503).contains("GitHub 服务器出错"));
         assert_eq!(update_err(418), "检查更新失败 · HTTP 418");
+    }
+
+    #[test]
+    fn in_app_hotkeys_default_and_survive() {
+        let providers = r#"[{"id":"p1","name":"x","protocol":"openai","base_url":"https://x/v1","model":"m"}]"#;
+        let (cfg, _) = parse_config(&format!(r#"{{"providers":{providers}}}"#));
+        assert_eq!(cfg.new_hotkey, "Ctrl+N");
+        assert_eq!(cfg.pin_hotkey, "Ctrl+Shift+P");
+
+        let (cfg, _) = parse_config(&format!(
+            r#"{{"providers":{providers},"pin_hotkey":"Ctrl+Alt+P","new_hotkey":" "}}"#
+        ));
+        assert_eq!(cfg.pin_hotkey, "Ctrl+Alt+P");
+        assert_eq!(cfg.new_hotkey, "Ctrl+N");
     }
 
     #[test]
