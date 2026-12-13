@@ -675,6 +675,17 @@ fn is_newer(latest: &str, current: &str) -> bool {
     }
 }
 
+// GitHub 匿名 API 每小时 60 次，403 基本都是同一出口 IP 的配额被用完，
+// 说成「检查更新失败」会让人以为程序坏了
+fn update_err(status: u16) -> String {
+    match status {
+        403 | 429 => "GitHub 限流：暂时查不到新版，过一会儿再试".to_string(),
+        404 => "GitHub 上找不到最新版本（release 可能未发布）".to_string(),
+        500..=599 => format!("GitHub 服务器出错 · HTTP {status}，过一会儿再试"),
+        _ => format!("检查更新失败 · HTTP {status}"),
+    }
+}
+
 fn hex_of(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -704,7 +715,7 @@ async fn fetch_latest(current: &str) -> Result<Option<UpdateInfo>, String> {
         .map_err(|_| "无法连接 GitHub 检查更新".to_string())?;
     let status = resp.status().as_u16();
     if !(200..300).contains(&status) {
-        return Err(format!("检查更新失败 · HTTP {status}"));
+        return Err(update_err(status));
     }
     let text = resp.text().await.unwrap_or_default();
     let info = parse_release(&text)?;
@@ -1207,8 +1218,8 @@ mod tests {
     use std::time::Duration;
     use super::{
         clamp_to_monitors, digest_ok, download_timeout, is_newer, normalize_sessions, parse_config,
-        parse_hotkey_arg, parse_release, parse_sessions, sha256_hex, Protocol, Session, SessionFile,
-        Turn, WindowState,
+        parse_hotkey_arg, parse_release, parse_sessions, sha256_hex, update_err, Protocol, Session,
+        SessionFile, Turn, WindowState,
     };
 
     fn session(id: &str) -> Session {
@@ -1218,6 +1229,16 @@ mod tests {
             updated_at: 0,
             messages: Vec::new(),
         }
+    }
+
+    #[test]
+    fn update_errors_say_what_to_do() {
+        // 403 是配额问题，不能让人以为程序坏了
+        assert!(update_err(403).contains("限流"));
+        assert!(update_err(429).contains("限流"));
+        assert!(update_err(404).contains("release"));
+        assert!(update_err(503).contains("GitHub 服务器出错"));
+        assert_eq!(update_err(418), "检查更新失败 · HTTP 418");
     }
 
     #[test]
