@@ -19,21 +19,21 @@
           <button id="sess-new" class="link sess-add">＋ 新建会话</button>
         </div>
       </div>
+      <button id="pin" class="icon" title="钉住窗口：失焦也不隐藏">📍</button>
       <button id="close" class="icon" title="隐藏 (Esc)">×</button>
     </div>
 
     <main id="ask">
-      <textarea id="q" rows="2" placeholder="问点什么… (粘贴或复制一段文本后按热键会自动带入)" autofocus></textarea>
-      <div class="hint">
-        <span id="status">Enter 发送 · Shift+Enter 换行 · Esc 隐藏</span>
-        <span class="spacer"></span>
-        <button id="settings-btn" class="link">设置</button>
-      </div>
-      <section id="answer" hidden></section>
-      <div id="actions" hidden>
-        <button id="copy">复制</button>
-        <button id="followup">继续追问</button>
-        <button id="new">新问题</button>
+      <section id="thread"></section>
+      <button id="jump" class="icon" title="回到底部" hidden>↓</button>
+      <div class="composer">
+        <textarea id="q" rows="2" placeholder="问点什么… (粘贴或复制一段文本后按热键会自动带入)" autofocus></textarea>
+        <div class="hint">
+          <span id="status">Enter 发送 · Shift+Enter 换行 · Esc 隐藏</span>
+          <span class="spacer"></span>
+          <button id="stop" class="link" hidden>停止</button>
+          <button id="settings-btn" class="link">设置</button>
+        </div>
       </div>
     </main>
 
@@ -182,6 +182,8 @@
       </div>
     </main>
 
+    <script src="marked.min.js"></script>
+    <script src="purify.min.js"></script>
     <script src="app.js" type="module"></script>
   </body>
 </html>

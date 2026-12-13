@@ -4,6 +4,7 @@ mod protocol;
 
 use std::path::PathBuf;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -50,6 +51,9 @@ struct Config {
     active: String,
     #[serde(default)]
     providers: Vec<Provider>,
+    /// 钉住：失焦时不自动隐藏（设置页同样受益）
+    #[serde(default)]
+    pinned: bool,
 }
 
 impl Default for Config {
@@ -59,6 +63,7 @@ impl Default for Config {
             hotkey: default_hotkey(),
             active: p.id.clone(),
             providers: vec![p],
+            pinned: false,
         }
     }
 }
@@ -172,6 +177,16 @@ struct WindowState {
 
 type WindowStateStore = Arc<Mutex<Option<WindowState>>>;
 
+/// 焦点策略：钉住或停在设置页时不因失焦隐藏
+#[derive(Default)]
+struct UiState {
+    pinned: AtomicBool,
+    settings: AtomicBool,
+}
+
+/// 中断当前流式回答的软停止标志
+static STOP_ASK: AtomicBool = AtomicBool::new(false);
+
 fn window_state_path(app: &AppHandle) -> Result<PathBuf, String> {
     let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -270,6 +285,7 @@ fn parse_config(raw: &str) -> (Config, bool) {
         hotkey: v["hotkey"].as_str().unwrap_or(DEFAULT_HOTKEY).to_string(),
         active: p.id.clone(),
         providers: vec![p],
+        pinned: false,
     };
     (cfg, true)
 }
@@ -485,6 +501,8 @@ async fn ask(
     history: Vec<Turn>,
     channel: Channel<StreamEvent>,
 ) -> Result<(), String> {
+    // 每次提问重置停止标志：上一轮的 stop 不该带走这一轮
+    STOP_ASK.store(false, Ordering::SeqCst);
     let cfg = load_config(&app)?;
     let Some(p) = cfg
         .providers
@@ -536,6 +554,10 @@ async fn ask(
     let mut stream = resp.bytes_stream();
     let mut buf = String::new();
     while let Some(chunk) = stream.next().await {
+        // 用户点了停止：只关本地流，Done 也不发，前端自己收尾
+        if STOP_ASK.load(Ordering::SeqCst) {
+            return Ok(());
+        }
         let Ok(chunk) = chunk else { break };
         buf.push_str(&String::from_utf8_lossy(&chunk));
         while let Some(pos) = buf.find('\n') {
@@ -562,6 +584,33 @@ async fn ask(
 
 fn snippet(text: &str) -> String {
     text.chars().take(300).collect()
+}
+
+#[tauri::command]
+fn stop_ask() {
+    STOP_ASK.store(true, Ordering::SeqCst);
+}
+
+/// 钉住开关：同时决定失焦是否隐藏
+#[tauri::command]
+fn set_pinned(app: AppHandle, pinned: bool) -> Result<(), String> {
+    if let Some(ui) = app.try_state::<UiState>() {
+        ui.pinned.store(pinned, Ordering::SeqCst);
+    }
+    let mut cfg = load_config(&app)?;
+    if cfg.pinned != pinned {
+        cfg.pinned = pinned;
+        write_config(&app, &cfg)?;
+    }
+    Ok(())
+}
+
+/// 前端切换问答/设置视图时调用，决定失焦能不能隐藏
+#[tauri::command]
+fn set_view(app: AppHandle, settings: bool) {
+    if let Some(ui) = app.try_state::<UiState>() {
+        ui.settings.store(settings, Ordering::SeqCst);
+    }
 }
 
 const UPDATE_LATEST: &str = "https://api.github.com/repos/Zenty-Me/quickchat/releases/latest";
@@ -975,7 +1024,10 @@ pub fn run() {
             get_autostart,
             set_autostart,
             reset_window,
-            config_dir
+            config_dir,
+            set_pinned,
+            set_view,
+            stop_ask
         ])
         .setup(|app| {
             let handle = app.handle().clone();
@@ -990,6 +1042,13 @@ pub fn run() {
 
             let store: WindowStateStore = Arc::new(Mutex::new(None));
             app.manage(store.clone());
+
+            // 钉住状态要跟着配置恢复，否则重启后设置页一失焦就消失
+            let pinned = load_config(&handle).map(|c| c.pinned).unwrap_or(false);
+            app.manage(UiState {
+                pinned: AtomicBool::new(pinned),
+                settings: AtomicBool::new(false),
+            });
 
             if let Some(win) = app.get_webview_window("main") {
                 let saved = load_window_state(&handle);
@@ -1023,6 +1082,14 @@ pub fn run() {
                         std::thread::spawn(move || {
                             // 原生 select 弹层会抢焦点，立刻隐藏会让下拉一打开窗口就消失
                             std::thread::sleep(std::time::Duration::from_millis(250));
+                            // 钉住或停在设置页时不因失焦消失（改配置必然要切窗口切回来）
+                            if let Some(ui) = w.app_handle().try_state::<UiState>() {
+                                let stay = ui.pinned.load(Ordering::SeqCst)
+                                    || ui.settings.load(Ordering::SeqCst);
+                                if stay {
+                                    return;
+                                }
+                            }
                             if !w.is_focused().unwrap_or(false) && !foreground_is_ours() {
                                 let _ = w.hide();
                                 flush_window_state(w.app_handle());

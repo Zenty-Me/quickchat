@@ -5,8 +5,7 @@ import { PRESETS, inferProtocol, presetForProvider } from "./presets.js";
 
 const $ = (id) => document.getElementById(id);
 const qEl = $("q");
-const answerEl = $("answer");
-const actionsEl = $("actions");
+const threadEl = $("thread");
 const statusEl = $("status");
 const askView = $("ask");
 const settingsView = $("settings");
@@ -14,7 +13,11 @@ const settingsView = $("settings");
 let config = { hotkey: "", active: "", providers: [] };
 let sessionFile = { active: "", sessions: [] };
 let streaming = false;
-let lastAnswer = "";
+let streamTarget = null; // 流式回答记回发起时那个会话
+let streamText = "";
+let streamEl = null;
+let errorText = "";
+let pinned = false;
 let editId = "";
 let manualProto = false;
 let fetchedModels = false;
@@ -29,8 +32,6 @@ const cut = (s, n) => Array.from(s).slice(0, n).join("");
 const providerById = (id) => config.providers.find((p) => p.id === id);
 const activeProvider = () => providerById(config.active);
 const curSession = () => sessionFile.sessions.find((s) => s.id === sessionFile.active);
-// ask 的上下文始终来自当前会话，避免「切走再切回丢历史」
-const sessionHistory = () => (curSession()?.messages || []).slice(-6);
 
 const ESC = (s) =>
   String(s)
@@ -39,62 +40,114 @@ const ESC = (s) =>
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;");
 
+const markedLib = window.marked;
+const purifyLib = window.DOMPurify;
+
 function md(src) {
-  const blocks = [];
-  let text = ESC(src).replace(/```(\w*)\n([\s\S]*?)```/g, (_, lang, code) => {
-    blocks.push(`<pre><code>${code.replace(/\n$/, "")}</code></pre>`);
-    return `\u0000${blocks.length - 1}\u0000`;
-  });
-
-  text = text
-    .replace(/`([^`\n]+)`/g, "<code>$1</code>")
-    .replace(/^###\s+(.*)$/gm, "<h3>$1</h3>")
-    .replace(/^##\s+(.*)$/gm, "<h2>$1</h2>")
-    .replace(/^#\s+(.*)$/gm, "<h1>$1</h1>")
-    .replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>")
-    .replace(/(^|[\s(])\*([^*\n]+)\*/g, "$1<em>$2</em>")
-    .replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, '<a href="$2" target="_blank">$1</a>');
-
-  text = text.replace(/(?:^|\n)((?:(?:[-*]|\d+\.)\s+.*(?:\n|$))+)/g, (m, list) => {
-    const lines = list.trim().split("\n");
-    const tag = /^\d+\./.test(lines[0]) ? "ol" : "ul";
-    const items = lines.map((l) => `<li>${l.replace(/^(?:[-*]|\d+\.)\s+/, "")}</li>`).join("");
-    return `\n<${tag}>${items}</${tag}>`;
-  });
-
-  text = text.replace(/(?:^|\n)((?:&gt;\s?.*(?:\n|$))+)/g, (m, q) => {
-    const body = q.trim().split("\n").map((l) => l.replace(/^&gt;\s?/, "")).join("<br>");
-    return `\n<blockquote>${body}</blockquote>`;
-  });
-
-  text = text
-    .split(/\n{2,}/)
-    .map((p) =>
-      /^\s*<(!?h\d|ul|ol|pre|blockquote)/.test(p) || /^\s*\u0000\d+\u0000\s*$/.test(p)
-        ? p
-        : `<p>${p.replace(/\n/g, "<br>")}</p>`,
-    )
-    .join("");
-
-  return text.replace(/\u0000(\d+)\u0000/g, (_, i) => blocks[Number(i)]);
+  // 库没加载时退化成纯文本转义，不至于白屏
+  if (!markedLib || !purifyLib) return `<p>${ESC(src).replace(/\n/g, "<br>")}</p>`;
+  // marked 输出统一过 DOMPurify：模型返回的 HTML 会直接塞进 innerHTML
+  return purifyLib.sanitize(markedLib.parse(src, { breaks: true, gfm: true }));
 }
 
-function render(text) {
-  answerEl.hidden = false;
-  answerEl.innerHTML = md(text);
-  answerEl.scrollTop = answerEl.scrollHeight;
+// 上下文与界面显示都是这一份消息，只截最后 6 条交给 ask
+const sessionHistory = () => (curSession()?.messages || []).slice(-6);
+
+// 一条消息 = .msg(.me|.ai) > .body(.md) + .acts(复制等)
+function bubble(m) {
+  const el = document.createElement("div");
+  el.className = "msg " + (m.role === "user" ? "me" : "ai");
+  const body = document.createElement("div");
+  body.className = "body";
+  if (m.role === "user") body.textContent = m.content;
+  else body.innerHTML = md(m.content);
+  el.append(body);
+  if (m.role !== "user") el.append(msgActs(() => m.content));
+  return el;
+}
+
+function msgActs(getText) {
+  const acts = document.createElement("div");
+  acts.className = "acts";
+  const copy = document.createElement("button");
+  copy.className = "link";
+  copy.type = "button";
+  copy.textContent = "复制";
+  copy.onclick = () => {
+    copyText(getText());
+    copy.textContent = "已复制";
+    setTimeout(() => (copy.textContent = "复制"), 1200);
+  };
+  acts.append(copy);
+  return acts;
+}
+
+function atBottom() {
+  return threadEl.scrollHeight - threadEl.scrollTop - threadEl.clientHeight < 48;
+}
+
+function scrollDown(force) {
+  if (force || atBottom()) threadEl.scrollTop = threadEl.scrollHeight;
+  updateJump();
+}
+
+// 往上翻历史时不抢滚动条，只在离开底部时露出「回到底部」
+function updateJump() {
+  $("jump").hidden = atBottom();
+}
+
+// 流式每帧重排整段回答，长答案下拖垮滚动：只按 ~60ms 节流
+let renderTimer = 0;
+function paintStream(force) {
+  if (force) {
+    clearTimeout(renderTimer);
+    renderTimer = 0;
+  } else if (renderTimer) return;
+  else {
+    renderTimer = setTimeout(() => {
+      renderTimer = 0;
+      paintStream(true);
+    }, 60);
+    return;
+  }
+  if (!streamEl) return;
+  const stick = atBottom();
+  streamEl.querySelector(".body").innerHTML = md(streamText);
+  if (stick) threadEl.scrollTop = threadEl.scrollHeight;
+}
+
+function addMsgEl(el, force) {
+  const stick = atBottom();
+  threadEl.append(el);
+  if (force || stick) threadEl.scrollTop = threadEl.scrollHeight;
+}
+
+function clearThread() {
+  threadEl.textContent = "";
+  streamEl = null;
+  streamText = "";
+  errorText = "";
+  $("stop").hidden = true;
+}
+
+// 切会话/唤起时整段重绘当前会话
+function applySession() {
+  clearThread();
+  qEl.value = "";
+  const s = curSession();
+  if (!s) return;
+  for (const m of s.messages) threadEl.append(bubble(m));
+  if (s.messages.length) threadEl.scrollTop = threadEl.scrollHeight;
 }
 
 function resetView() {
-  answerEl.hidden = true;
-  answerEl.textContent = "";
-  actionsEl.hidden = true;
-  lastAnswer = "";
+  clearThread();
   statusEl.textContent = "Enter 发送 · Shift+Enter 换行 · Esc 隐藏";
 }
 
 function setBusy(busy) {
   streaming = busy;
+  $("stop").hidden = !busy;
   statusEl.textContent = busy ? "生成中…" : "Enter 发送 · Shift+Enter 换行 · Esc 隐藏";
 }
 
@@ -133,20 +186,6 @@ async function loadSessions() {
   if (!curSession()) sessionFile.active = sessionFile.sessions[0].id;
   applySession();
   renderSessions();
-}
-
-// 把当前会话的最后一条回答放回 #answer，切回旧会话能看到上次答到哪
-function applySession() {
-  resetView();
-  qEl.value = "";
-  const s = curSession();
-  if (!s) return;
-  const last = [...s.messages].reverse().find((m) => m.role === "assistant");
-  if (last && last.content) {
-    lastAnswer = last.content;
-    render(last.content);
-    actionsEl.hidden = false;
-  }
 }
 
 function renderSessions() {
@@ -268,72 +307,98 @@ document.addEventListener("pointerdown", (e) => {
 
 async function send() {
   const prompt = qEl.value.trim();
-  if (!prompt || streaming) return;
+  if (!prompt) return;
+  if (streaming) {
+    // 正在生成时再按回车：停掉上一轮，直接发新问题，别让用户等
+    invoke("stop_ask").catch(() => {});
+    finishStream(streamText, "");
+  }
 
   // 流式期间用户可能切会话，回答必须记回发起时那个会话
   const target = curSession();
-  // 提问与答案留在 send 的闭包里：resetView() 可能流式中途被触发（prefill/切会话），清不到它们
   const p0 = prompt;
-  let acc = "";
   qEl.value = "";
-  answerEl.hidden = false;
-  answerEl.textContent = "";
-  actionsEl.hidden = true;
-  lastAnswer = "";
+  qEl.style.height = "auto";
   setBusy(true);
+
+  addMsgEl(bubble({ role: "user", content: p0 }), true);
+  // 立刻入库：流式中切走会话也不会丢掉这句提问
+  recordTurn(target, p0, "");
+  // 首字到达前先占位，避免点完发送像卡死
+  streamEl = document.createElement("div");
+  streamEl.className = "msg ai pending";
+  const sbody = document.createElement("div");
+  sbody.className = "body";
+  sbody.textContent = "思考中…";
+  streamEl.append(sbody);
+  addMsgEl(streamEl, true);
+
+  streamTarget = target;
+  streamText = "";
 
   const channel = new Channel();
   channel.onmessage = (ev) => {
     if (ev.t === "Delta") {
-      acc += ev.v;
-      lastAnswer = acc;
-      render(acc);
+      streamText += ev.v;
+      if (streamEl) streamEl.classList.remove("pending");
+      paintStream(false);
     } else if (ev.t === "Done") {
-      setBusy(false);
-      if (acc) {
-        // acc 才是权威答案：中途 resetView 可能已清空 lastAnswer，复制按钮还要用它
-        lastAnswer = acc;
-        recordTurn(target, p0, acc);
-        // 回答期间用户切走了：不把旧会话的回答写进新会话的视图
-        if (target !== curSession()) {
-          const draft = qEl.value;
-          applySession();
-          qEl.value = draft;
-        } else actionsEl.hidden = false;
-      } else {
-        actionsEl.hidden = false;
-        render("（空回答）");
-      }
+      finishStream(streamText, "");
     } else if (ev.t === "Error") {
-      setBusy(false);
-      // 与 Done 一致：错误不写进用户已经切过去的会话，但仍要告知失败
-      if (target !== curSession()) {
-        const draft = qEl.value;
-        applySession();
-        qEl.value = draft;
-        statusEl.textContent = "上一会话请求失败";
-      } else {
-        answerEl.hidden = false;
-        answerEl.innerHTML = `<p class="err">${ESC(ev.v)}</p>`;
-      }
+      finishStream(streamText, ev.v);
       if (/API Key|服务商/.test(ev.v)) showSettings();
     }
   };
 
   try {
-    await invoke("ask", { prompt, history: sessionHistory(), channel });
+    await invoke("ask", { prompt: p0, history: sessionHistory(), channel });
   } catch (e) {
-    setBusy(false);
-    answerEl.hidden = false;
-    answerEl.innerHTML = `<p class="err">${ESC(String(e))}</p>`;
+    finishStream(streamText, String(e));
   }
 }
 
+// 收尾：写回会话（可能已切走/删除），并把流式占位换成最终渲染
+function finishStream(text, err) {
+  const target = streamTarget;
+  streamTarget = null;
+  setBusy(false);
+  // 停止/失败且没有内容时也要留一条记录，否则历史里会剩下孤立的提问
+  const saved = text || (err ? "（出错：" + err + "）" : "（已停止）");
+  if (target !== curSession()) {
+    // 用户切走了：结果记回原会话，不动当前视图
+    recordTurn(target, "", saved);
+    return;
+  }
+  const box = streamEl;
+  streamEl = null;
+  if (!box) return;
+  box.classList.remove("pending");
+  const body = box.querySelector(".body");
+  if (err) {
+    body.innerHTML = text ? md(text) : "";
+    const e = document.createElement("p");
+    e.className = "err";
+    e.textContent = err;
+    body.append(e);
+  } else if (text) {
+    body.innerHTML = md(text);
+  } else {
+    const p = document.createElement("p");
+    p.className = "muted";
+    p.textContent = saved;
+    body.replaceChildren(p);
+  }
+  // 提问已即时入库，这里只补回答；停止/出错也存已生成的部分
+  recordTurn(target, "", saved);
+  box.append(msgActs(() => text || saved));
+  scrollDown(true);
+}
+
 function recordTurn(s, prompt, answer) {
-  // 会话可能在回答期间被删除：别写进已脱离列表的对象
   if (!s || !sessionFile.sessions.includes(s)) return;
   if (s.title === "新会话" && prompt) s.title = cut(prompt, 20);
-  s.messages.push({ role: "user", content: prompt }, { role: "assistant", content: answer });
+  if (prompt) s.messages.push({ role: "user", content: prompt });
+  if (answer) s.messages.push({ role: "assistant", content: answer });
   s.updated_at = Date.now();
   persistSessions();
   renderSessions();
@@ -420,7 +485,8 @@ async function installUpdate() {
 function saveConfigNow() {
   clearTimeout(persistTimer);
   persistTimer = 0;
-  return invoke("set_config", { config }).catch((e) => {
+  // 钉住是后端内核态（失焦判定用），set_config 会整份覆盖，这里补回真值
+  return invoke("set_config", { config: { ...config, pinned } }).catch((e) => {
     setTestState(`配置保存失败：${String(e).slice(0, 60)}`, "err");
   });
 }
@@ -892,6 +958,7 @@ document.querySelector(".snav").onclick = (e) => {
 function showSettings() {
   askView.hidden = true;
   settingsView.hidden = false;
+  invoke("set_view", { settings: true }).catch(() => {});
   openPanel(false);
   if (updateInfo) renderUpdate(updateInfo);
   showPane("providers");
@@ -907,6 +974,7 @@ async function leaveSettings() {
   if (applyEdits()) await saveConfigNow();
   settingsView.hidden = true;
   askView.hidden = false;
+  invoke("set_view", { settings: false }).catch(() => {});
   qEl.focus();
 }
 
@@ -921,6 +989,8 @@ async function loadConfig() {
     statusEl.textContent = "读取配置失败";
     return;
   }
+  pinned = !!config.pinned;
+  paintPin();
   const p = activeProvider();
   const ok = p ? await invoke("key_status", { providerId: p.id }).catch(() => false) : false;
   if (!ok) showSettings();
@@ -948,26 +1018,28 @@ invoke("app_version")
     $("about-version").textContent = "未知";
   });
 
-$("copy").onclick = () => {
-  copyText(lastAnswer);
-  statusEl.textContent = "已复制";
-  setTimeout(() => setBusy(false), 1200);
+function paintPin() {
+  const b = $("pin");
+  b.classList.toggle("on", pinned);
+  b.title = pinned ? "已钉住：失焦不隐藏（点击取消）" : "钉住窗口：失焦也不隐藏";
+  b.textContent = pinned ? "📌" : "📍";
+}
+
+$("pin").onclick = () => {
+  pinned = !pinned;
+  paintPin();
+  invoke("set_pinned", { pinned }).catch(() => {});
+  statusEl.textContent = pinned ? "已钉住：切走窗口也不消失" : "已取消钉住";
 };
 
-$("followup").onclick = () => {
-  if (!lastAnswer) return;
-  answerEl.hidden = true;
-  answerEl.textContent = "";
-  actionsEl.hidden = true;
-  qEl.focus();
-};
+$("jump").onclick = () => scrollDown(true);
 
-$("new").onclick = () => {
-  // 当前会话还是空的就只清视图，避免脏下一串空白会话
-  if (curSession()?.messages.length) return createSession();
-  resetView();
-  qEl.value = "";
-  qEl.focus();
+threadEl.addEventListener("scroll", updateJump);
+
+$("stop").onclick = () => {
+  // 后端停下后不再发 Done，前端自己收尾
+  invoke("stop_ask").catch(() => {});
+  finishStream(streamText, "");
 };
 
 qEl.addEventListener("keydown", (e) => {
@@ -992,13 +1064,12 @@ document.addEventListener("keydown", (e) => {
 
 listen("prefill", (event) => {
   const text = event.payload;
-  if (typeof text === "string" && text.trim()) {
-    resetView();
-    qEl.value = text.trim();
-    qEl.style.height = "auto";
-    qEl.style.height = Math.min(qEl.scrollHeight, 150) + "px";
-  }
+  // 没有可带入的文本就留在上次的视图（设置页不会被强行踢回问答页）
+  if (typeof text !== "string" || !text.trim()) return;
   showAsk();
+  qEl.value = text.trim();
+  qEl.style.height = "auto";
+  qEl.style.height = Math.min(qEl.scrollHeight, 150) + "px";
   qEl.focus();
 });
 
