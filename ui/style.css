@@ -358,6 +358,21 @@ button.icon {
 button.icon:hover { color: var(--fg); border: none; }
 button.icon.on { color: var(--accent); }
 
+/* 顶栏思考档位：只占内容宽，样式压扁避免撑高 30px 的标题栏 */
+select.bar-sel {
+  width: auto;
+  max-width: 130px;
+  flex: 0 0 auto;
+  padding: 1px 4px;
+  border: none;
+  background: none;
+  color: var(--muted);
+  font-size: 11px;
+  cursor: pointer;
+}
+select.bar-sel:hover { color: var(--fg); }
+select.bar-sel:focus { border: none; color: var(--accent); }
+
 button:disabled { opacity: 0.45; cursor: default; }
 
 /* 设置页：左侧分类栏 + 右侧内容面板；520px 宽窗口下右侧剩约 390px */

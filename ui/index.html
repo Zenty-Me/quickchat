@@ -19,6 +19,7 @@
           <button id="sess-new" class="link sess-add">＋ 新建会话</button>
         </div>
       </div>
+      <select id="think-sel" class="bar-sel" data-tauri-drag-region="false" title="思考强度（对当前服务商生效）"></select>
       <button id="pin" class="icon" title="钉住窗口：失焦也不隐藏">📍</button>
       <button id="close" class="icon" title="隐藏 (Esc)">×</button>
     </div>
@@ -84,6 +85,11 @@
                 <input id="s-key" type="password" spellcheck="false" placeholder="留空则不修改" />
               </div>
               <div class="proto-line" id="proto-line">协议：OpenAI 兼容（自动识别）</div>
+              <div class="field">
+                <span class="lbl">思考</span>
+                <select id="s-thinking"></select>
+                <span class="muted" id="thinking-hint"></span>
+              </div>
               <details class="adv">
                 <summary>高级</summary>
                 <div class="field">

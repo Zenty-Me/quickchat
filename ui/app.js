@@ -43,11 +43,22 @@ const ESC = (s) =>
 const markedLib = window.marked;
 const purifyLib = window.DOMPurify;
 
+function parseMd(src) {
+  return purifyLib.sanitize(markedLib.parse(src, { breaks: true, gfm: true }));
+}
+
+// 同一段内容切会话/重绘时反复出现，缓存解析结果
+const mdCache = new Map();
 function md(src) {
   // 库没加载时退化成纯文本转义，不至于白屏
   if (!markedLib || !purifyLib) return `<p>${ESC(src).replace(/\n/g, "<br>")}</p>`;
-  // marked 输出统一过 DOMPurify：模型返回的 HTML 会直接塞进 innerHTML
-  return purifyLib.sanitize(markedLib.parse(src, { breaks: true, gfm: true }));
+  let out = mdCache.get(src);
+  if (out === undefined) {
+    out = parseMd(src);
+    if (mdCache.size > 60) mdCache.clear();
+    mdCache.set(src, out);
+  }
+  return out;
 }
 
 // 上下文与界面显示都是这一份消息，只截最后 6 条交给 ask
@@ -96,8 +107,59 @@ function updateJump() {
   $("jump").hidden = atBottom();
 }
 
-// 流式每帧重排整段回答，长答案下拖垮滚动：只按 ~60ms 节流
+// 流式每帧重排整段会把主线程拖满（32 KB 时约 20 ms/帧）：已闭合的段落只解析一次，
+// 每帧只重排最后一个未闭合段落（一个 div），长答案下帧成本与答案长度无关
 let renderTimer = 0;
+// 已固化的截止位置；它总是在代码块外，所以 fence 状态每帧从它重新推
+let stableAt = 0;
+
+function resetRender() {
+  stableAt = 0;
+}
+
+// 推进到最后一个安全的空行，返回新固化的那段 HTML。
+// 空行后面若还是同一列表（loose list / 缩进续行），在那里切会把列表拆开、编号从 1 重来，所以跳过
+function foldStable(src) {
+  const isItem = (l) => /^\s*([-*+]|\d+[.)])\s/.test(l);
+  const nested = (l) => /^\s{2,}|^\t/.test(l);
+  let pos = stableAt;
+  let safe = -1;
+  let inFence = false;
+  let listOpen = false;
+  while (pos < src.length) {
+    const nl = src.indexOf("\n", pos);
+    if (nl < 0) break;
+    const line = src.slice(pos, nl);
+    if (/^\s*(```|~~~)/.test(line)) inFence = !inFence;
+    else if (!inFence && !line.trim()) {
+      // 找下一个非空行，它决定这个空行是不是真边界
+      let next = "";
+      for (let k = nl + 1; ;) {
+        const m = src.indexOf("\n", k);
+        if (m < 0) {
+          next = src.slice(k);
+          break;
+        }
+        if (src.slice(k, m).trim()) {
+          next = src.slice(k, m);
+          break;
+        }
+        k = m + 1;
+      }
+      // 结尾还没写完的内容不切，免得每帧都把最后一句重新解析
+      if (next.trim() && !(listOpen && (isItem(next) || nested(next)))) safe = nl + 1;
+    } else if (line.trim()) {
+      if (isItem(line)) listOpen = true;
+      else if (!nested(line)) listOpen = false;
+    }
+    pos = nl + 1;
+  }
+  if (safe < 0) return "";
+  const html = parseMd(src.slice(stableAt, safe));
+  stableAt = safe;
+  return html;
+}
+
 function paintStream(force) {
   if (force) {
     clearTimeout(renderTimer);
@@ -112,7 +174,12 @@ function paintStream(force) {
   }
   if (!streamEl) return;
   const stick = atBottom();
-  streamEl.querySelector(".body").innerHTML = md(streamText);
+  const body = streamEl.querySelector(".body");
+  const tail = body.lastElementChild;
+  const done = foldStable(streamText);
+  if (tail && done) tail.insertAdjacentHTML("beforebegin", done);
+  if (tail) tail.innerHTML = parseMd(streamText.slice(stableAt));
+  else body.innerHTML = parseMd(streamText);
   if (stick) threadEl.scrollTop = threadEl.scrollHeight;
 }
 
@@ -124,17 +191,24 @@ function addMsgEl(el, force) {
 
 function clearThread() {
   threadEl.textContent = "";
+  appliedKey = "";
   streamEl = null;
   streamText = "";
   errorText = "";
+  resetRender();
   $("stop").hidden = true;
 }
 
-// 切会话/唤起时整段重绘当前会话
+// 切会话时整段重绘当前会话；内容没变（切回同一会话、空会话新建）就不重排，
+// 长会话重绘一次实测 30–100 ms，全部卡在首次绘制前
+let appliedKey = "";
 function applySession() {
+  const s = curSession();
+  const key = s ? `${s.id}|${s.messages.length}|${s.messages.at(-1)?.content.length ?? 0}` : "";
+  if (key && key === appliedKey && !streaming) return;
   clearThread();
   qEl.value = "";
-  const s = curSession();
+  appliedKey = key;
   if (!s) return;
   for (const m of s.messages) threadEl.append(bubble(m));
   if (s.messages.length) threadEl.scrollTop = threadEl.scrollHeight;
@@ -224,7 +298,12 @@ function switchSession(id) {
 function createSession() {
   // 当前会话还是空的就只清草稿，避免连按新建堆出一串空会话
   const cur = curSession();
-  if (cur && !cur.messages.length) return applySession();
+  if (cur && !cur.messages.length) {
+    qEl.value = "";
+    qEl.style.height = "auto";
+    qEl.focus();
+    return;
+  }
   const s = newSessionObj();
   sessionFile.sessions.unshift(s);
   sessionFile.active = s.id;
@@ -331,16 +410,27 @@ async function send() {
   streamEl.className = "msg ai pending";
   const sbody = document.createElement("div");
   sbody.className = "body";
-  sbody.textContent = "思考中…";
+  // 末尾这个 div 是流式期间唯一需要重排的节点，前面固化的段落不再动
+  const tail = document.createElement("div");
+  tail.textContent = "思考中…";
+  sbody.append(tail);
   streamEl.append(sbody);
   addMsgEl(streamEl, true);
+  // 上游首字实测可能等 20 s+，把等待时长显出来，比一个静止的"思考中…"像活着
+  const t0 = performance.now();
+  const tick = setInterval(() => {
+    if (!tail.isConnected) return clearInterval(tick);
+    tail.textContent = `思考中… ${Math.round((performance.now() - t0) / 1000)}s`;
+  }, 500);
 
   streamTarget = target;
   streamText = "";
+  resetRender();
 
   const channel = new Channel();
   channel.onmessage = (ev) => {
     if (ev.t === "Delta") {
+      if (streamText === "") clearInterval(tick);
       streamText += ev.v;
       if (streamEl) streamEl.classList.remove("pending");
       paintStream(false);
@@ -499,6 +589,7 @@ function scheduleSaveConfig() {
 }
 
 function renderCards() {
+  paintThinkBar();
   const box = $("provider-cards");
   box.textContent = "";
   for (const p of config.providers) {
@@ -619,6 +710,67 @@ $("catalog-list").onclick = async (e) => {
 
 const PROTO_NAME = { openai: "OpenAI 兼容", anthropic: "Anthropic", gemini: "Gemini" };
 
+// 思考档位按协议可选值不同：OpenAI 系靠 reasoning_effort（部分模型不接受 none），
+// 另两家只有「关 / 不干预」两种，所以默认一律不发参数。
+const THINKING_OPTS = {
+  openai: [
+    ["", "跟随服务商默认"],
+    ["auto", "自动（按问题难度）"],
+    ["low", "低（最快）"],
+    ["medium", "中"],
+    ["high", "高"],
+  ],
+  anthropic: [
+    ["", "跟随服务商默认"],
+    ["auto", "自动（按问题难度）"],
+    ["off", "关闭"],
+  ],
+  gemini: [
+    ["", "跟随服务商默认"],
+    ["auto", "自动（按问题难度）"],
+    ["off", "关闭"],
+  ],
+};
+const THINKING_HINT = {
+  openai: "自动：短问题用 low，长问题或分析类问题用 medium。不支持该档位的模型会报错，报错就改回默认。",
+  anthropic: "自动：简短问题关闭思考，长问题或分析类问题跟随默认。关闭后模型直接作答。",
+  gemini: "自动：简短问题把思考预算设为 0，其余跟随默认。",
+};
+
+// 协议不同可选值不同，缓存 key 带上当前值，切服务商/改档位都能重画
+function paintThinking(sel, proto, want, hint) {
+  const key = `${proto}|${want}`;
+  if (sel.dataset.key !== key) {
+    sel.dataset.key = key;
+    sel.textContent = "";
+    for (const [v, label] of THINKING_OPTS[proto] || THINKING_OPTS.openai) sel.append(new Option(label, v));
+    sel.value = want;
+  }
+  if (hint) hint.textContent = THINKING_HINT[proto] || "";
+}
+
+function fillThinking(proto, want) {
+  paintThinking($("s-thinking"), proto, want, $("thinking-hint"));
+}
+
+// 顶栏档位改的是当前服务商，与设置页同一个字段，落盘走同一条 set_config
+function paintThinkBar() {
+  const p = activeProvider();
+  const sel = $("think-sel");
+  sel.hidden = !p;
+  if (p) paintThinking(sel, p.protocol, p.thinking || "");
+}
+
+$("think-sel").onchange = () => {
+  const p = activeProvider();
+  if (!p) return;
+  p.thinking = $("think-sel").value;
+  paintThinkBar();
+  if (editId === p.id) fillThinking(p.protocol, p.thinking);
+  if (!streaming) statusEl.textContent = idleStatus();
+  saveConfigNow();
+};
+
 function fillModelDatalist(names) {
   const dl = $("model-list");
   dl.textContent = "";
@@ -627,6 +779,7 @@ function fillModelDatalist(names) {
 
 function updateProtoLine() {
   const proto = $("s-protocol").value;
+  fillThinking(proto, $("s-thinking").value);
   $("proto-line").textContent = `协议：${PROTO_NAME[proto]}（${manualProto ? "已手动指定" : "自动识别"}）`;
   const h = PRESETS.find((x) => x.protocol === proto);
   if (!$("s-base").value.trim()) $("s-base").placeholder = h?.base_url || "";
@@ -648,6 +801,7 @@ function openEdit(id) {
   $("s-base").value = p.base_url;
   $("s-model").value = p.model;
   $("s-protocol").value = p.protocol;
+  fillThinking(p.protocol, p.thinking || "");
   $("s-key").value = "";
   $("model-hint").textContent = "";
   fillModelDatalist(presetForProvider(p)?.models || []);
@@ -690,6 +844,8 @@ function applyEdits() {
   p.base_url = $("s-base").value.trim();
   p.model = $("s-model").value.trim();
   p.protocol = $("s-protocol").value;
+  p.thinking = $("s-thinking").value;
+  paintThinkBar();
   return p;
 }
 
@@ -709,8 +865,8 @@ $("edit").addEventListener("input", (e) => {
 });
 
 $("edit").addEventListener("change", (e) => {
-  if (e.target.id !== "s-protocol") return;
-  manualProto = true;
+  if (e.target.id === "s-protocol") manualProto = true;
+  else if (e.target.id !== "s-thinking") return;
   updateProtoLine();
   applyEdits();
   scheduleSaveConfig();
@@ -1030,6 +1186,7 @@ async function loadConfig() {
   }
   pinned = !!config.pinned;
   paintPin();
+  paintThinkBar();
   const p = activeProvider();
   const ok = p ? await invoke("key_status", { providerId: p.id }).catch(() => false) : false;
   if (!ok) showSettings();

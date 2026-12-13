@@ -47,9 +47,17 @@ fn system_text(messages: &[Value]) -> String {
         .join("\n")
 }
 
-pub fn build_body(p: Protocol, model: &str, messages: &[Value], stream: bool) -> Value {
+/// `thinking` 为空表示不发送任何思考参数（跟随服务商默认），其余值按协议下发：
+/// OpenAI 系直接作为 `reasoning_effort`（none/low/medium/…）；Anthropic 与 Gemini 只认 "off"。
+pub fn build_body(p: Protocol, model: &str, messages: &[Value], stream: bool, thinking: &str) -> Value {
     match p {
-        Protocol::OpenAi => json!({ "model": model, "messages": messages, "stream": stream }),
+        Protocol::OpenAi => {
+            let mut body = json!({ "model": model, "messages": messages, "stream": stream });
+            if !thinking.is_empty() {
+                body["reasoning_effort"] = json!(thinking);
+            }
+            body
+        }
         Protocol::Anthropic => {
             let system = system_text(messages);
             let msgs: Vec<Value> = messages
@@ -65,6 +73,10 @@ pub fn build_body(p: Protocol, model: &str, messages: &[Value], stream: bool) ->
             });
             if !system.is_empty() {
                 body["system"] = json!(system);
+            }
+            if thinking == "off" {
+                // 关闭 extended thinking；{"type":"enabled"} 在 Claude 4.7+ 已弃用，只能关不能开
+                body["thinking"] = json!({ "type": "disabled" });
             }
             body
         }
@@ -87,8 +99,29 @@ pub fn build_body(p: Protocol, model: &str, messages: &[Value], stream: bool) ->
             if !system.is_empty() {
                 body["systemInstruction"] = json!({ "parts": [{ "text": system }] });
             }
+            if thinking == "off" {
+                body["generationConfig"] = json!({ "thinkingConfig": { "thinkingBudget": 0 } });
+            }
             body
         }
+    }
+}
+
+/// 「自动」档：按问题形态估一次思考强度。短问题、无分析/代码特征就压到最低档，
+/// 其余交给服务商默认。判据是粗估，宁可多花时间也不让难题降智。
+pub fn auto_effort(p: Protocol, prompt: &str, ctx_chars: usize) -> String {
+    let heavy = prompt.chars().count() + ctx_chars > 600
+        || prompt.contains("```")
+        || ["分析", "为什么", "原理", "设计", "优化", "证明", "推导", "对比", "重构", "实现", "排查", "debug", "架构"]
+            .iter()
+            .any(|k| prompt.contains(k));
+    if heavy {
+        // Anthropic / Gemini 没有中间档，只能不干预
+        if p == Protocol::OpenAi { "medium".into() } else { String::new() }
+    } else if p == Protocol::OpenAi {
+        "low".into()
+    } else {
+        "off".into()
     }
 }
 
@@ -186,6 +219,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sends_thinking_switch_per_protocol() {
+        let msgs = vec![json!({"role":"user","content":"hi"})];
+        // OpenAI 系用 reasoning_effort 的值本身表达档位（none 会被部分模型拒绝，故默认不发）
+        let low = build_body(Protocol::OpenAi, "m", &msgs, true, "low");
+        assert_eq!(low["reasoning_effort"], "low");
+        let off = build_body(Protocol::Anthropic, "c", &msgs, true, "off");
+        assert_eq!(off["thinking"], json!({"type":"disabled"}));
+        assert!(build_body(Protocol::Anthropic, "c", &msgs, true, "low")
+            .get("thinking")
+            .is_none());
+        let gem = build_body(Protocol::Gemini, "g", &msgs, true, "off");
+        assert_eq!(gem["generationConfig"]["thinkingConfig"]["thinkingBudget"], 0);
+    }
+
+    #[test]
+    fn auto_effort_tracks_prompt_shape() {
+        let short = "1+1=?";
+        assert_eq!(auto_effort(Protocol::OpenAi, short, 0), "low");
+        assert_eq!(auto_effort(Protocol::Anthropic, short, 0), "off");
+        assert_eq!(auto_effort(Protocol::Gemini, short, 0), "off");
+        let hard = "帮我分析这段代码为什么死锁";
+        assert_eq!(auto_effort(Protocol::OpenAi, hard, 0), "medium");
+        assert_eq!(auto_effort(Protocol::Anthropic, hard, 0), "");
+        // 长会话里的短追问也要按难问题算
+        assert_eq!(auto_effort(Protocol::OpenAi, "第二点展开", 900), "medium");
+    }
+
+    #[test]
     fn parses_openai_sse() {
         assert!(matches!(
             parse_line(
@@ -215,9 +276,10 @@ mod tests {
             json!({"role":"system","content":"sys"}),
             json!({"role":"user","content":"hi"}),
         ];
-        let body = build_body(Protocol::OpenAi, "m", &msgs, true);
+        let body = build_body(Protocol::OpenAi, "m", &msgs, true, "");
         assert_eq!(body["model"], "m");
         assert_eq!(body["stream"], true);
+        assert!(body.get("reasoning_effort").is_none());
         assert_eq!(body["messages"].as_array().unwrap().len(), 2);
         assert_eq!(body["messages"][0]["role"], "system");
         assert_eq!(
@@ -233,9 +295,10 @@ mod tests {
             json!({"role":"user","content":"hi"}),
             json!({"role":"assistant","content":"yo"}),
         ];
-        let body = build_body(Protocol::Anthropic, "claude", &msgs, true);
+        let body = build_body(Protocol::Anthropic, "claude", &msgs, true, "");
         assert_eq!(body["system"], "sys");
         assert_eq!(body["max_tokens"], 2048);
+        assert!(body.get("thinking").is_none());
         let arr = body["messages"].as_array().unwrap();
         assert_eq!(arr.len(), 2);
         assert_eq!(arr[0]["role"], "user");
@@ -255,7 +318,8 @@ mod tests {
             json!({"role":"user","content":"c"}),
             json!({"role":"user","content":"d"}),
         ];
-        let body = build_body(Protocol::Gemini, "gemini-2.0-flash", &msgs, true);
+        let body = build_body(Protocol::Gemini, "gemini-2.0-flash", &msgs, true, "");
+        assert!(body.get("generationConfig").is_none());
         assert_eq!(body["systemInstruction"]["parts"][0]["text"], "sys");
         let arr = body["contents"].as_array().unwrap();
         assert_eq!(arr.len(), 3);

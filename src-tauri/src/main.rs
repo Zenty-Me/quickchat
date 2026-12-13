@@ -5,7 +5,7 @@ mod protocol;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use protocol::{Delta, Protocol};
@@ -44,6 +44,9 @@ struct Provider {
     base_url: String,
     #[serde(default = "default_model")]
     model: String,
+    /// 思考开关：空 = 不发参数（跟随服务商默认），"off" = 关，其余按协议当前后端支持的档位下发
+    #[serde(default)]
+    thinking: String,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -85,6 +88,7 @@ impl Default for Provider {
             protocol: Protocol::OpenAi,
             base_url: default_base_url(),
             model: default_model(),
+            thinking: "".into(),
         }
     }
 }
@@ -297,6 +301,7 @@ fn parse_config(raw: &str) -> (Config, bool) {
         protocol: Protocol::OpenAi,
         base_url,
         model: v["model"].as_str().unwrap_or(DEFAULT_MODEL).to_string(),
+        thinking: String::new(),
     };
     let cfg = Config {
         hotkey: v["hotkey"].as_str().unwrap_or(DEFAULT_HOTKEY).to_string(),
@@ -555,9 +560,16 @@ async fn ask(
     messages.push(serde_json::json!({ "role": "user", "content": prompt }));
 
     let url = protocol::endpoint(p.protocol, &p.base_url, &p.model);
-    let body = protocol::build_body(p.protocol, &p.model, &messages, true);
+    // 自动档每轮现算：难题才给额外思考时间，小问题不陪着想几十秒
+    let thinking = if p.thinking == "auto" {
+        let ctx: usize = history.iter().map(|t| t.content.chars().count()).sum();
+        protocol::auto_effort(p.protocol, &prompt, ctx)
+    } else {
+        p.thinking.clone()
+    };
+    let body = protocol::build_body(p.protocol, &p.model, &messages, true, &thinking);
 
-    let resp = match protocol::auth(p.protocol, reqwest::Client::new().post(&url), &key)
+    let resp = match protocol::auth(p.protocol, http().post(&url), &key)
         .json(&body)
         .send()
         .await
@@ -577,34 +589,56 @@ async fn ask(
     }
 
     let mut stream = resp.bytes_stream();
-    let mut buf = String::new();
+    // 按字节缓存、只把完整的行交给解析器：逐 chunk 做 lossy 拼接会把跨包的多字节字切坏
+    let mut buf: Vec<u8> = Vec::new();
+    let mut pending = String::new();
     while let Some(chunk) = stream.next().await {
         // 用户点了停止：只关本地流，Done 也不发，前端自己收尾
         if STOP_ASK.load(Ordering::SeqCst) {
             return Ok(());
         }
         let Ok(chunk) = chunk else { break };
-        buf.push_str(&String::from_utf8_lossy(&chunk));
-        while let Some(pos) = buf.find('\n') {
-            let line: String = buf.drain(..=pos).collect();
+        buf.extend_from_slice(&chunk);
+        let mut start = 0;
+        while let Some(rel) = buf[start..].iter().position(|b| *b == b'\n') {
+            let end = start + rel + 1;
+            let line = String::from_utf8_lossy(&buf[start..end]).into_owned();
+            start = end;
             match protocol::parse_line(p.protocol, &line) {
-                Delta::Text(t) => {
-                    let _ = channel.send(StreamEvent::Delta(t));
-                }
+                Delta::Text(t) => pending.push_str(&t),
                 Delta::Done => {
+                    flush_delta(&channel, &mut pending);
                     let _ = channel.send(StreamEvent::Done);
                     return Ok(());
                 }
                 Delta::Fail(msg) => {
+                    flush_delta(&channel, &mut pending);
                     let _ = channel.send(StreamEvent::Error(msg));
                     return Ok(());
                 }
                 Delta::Skip => {}
             }
         }
+        buf.drain(..start);
+        // 一个 chunk 常带多行增量：合并成一次 IPC，别一个 token 一条消息
+        flush_delta(&channel, &mut pending);
     }
+    flush_delta(&channel, &mut pending);
     let _ = channel.send(StreamEvent::Done);
     Ok(())
+}
+
+fn flush_delta(channel: &Channel<StreamEvent>, pending: &mut String) {
+    if pending.is_empty() {
+        return;
+    }
+    let _ = channel.send(StreamEvent::Delta(std::mem::take(pending)));
+}
+
+/// 复用同一个连接池：每次新建 Client 等于重新做一遍 TCP + TLS 握手（实测多 0.3–0.8 s）
+fn http() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(reqwest::Client::new)
 }
 
 fn snippet(text: &str) -> String {
@@ -730,7 +764,7 @@ fn digest_ok(digest: &str, hex: &str) -> bool {
 }
 
 async fn fetch_latest(current: &str) -> Result<Option<UpdateInfo>, String> {
-    let resp = reqwest::Client::new()
+    let resp = http()
         .get(UPDATE_LATEST)
         .header("User-Agent", format!("quickchat/{current}"))
         .header("Accept", "application/vnd.github+json")
@@ -858,7 +892,7 @@ async fn install_update(app: AppHandle, info: UpdateInfo) -> Result<(), String> 
 // shortcut: 只取第一页，模型数超过一页上限（Gemini 默认 50）时列表不全，需要时再加分页
 async fn fetch_models(p: &Provider, key: &str) -> Result<Vec<String>, String> {
     let url = protocol::models_endpoint(p.protocol, &p.base_url);
-    let resp = protocol::auth(p.protocol, reqwest::Client::new().get(&url), key)
+    let resp = protocol::auth(p.protocol, http().get(&url), key)
         .timeout(Duration::from_secs(8))
         .send()
         .await
@@ -884,13 +918,14 @@ enum ProbeError {
 
 async fn probe_chat(p: &Provider, key: &str) -> Result<(), ProbeError> {
     let msgs = vec![serde_json::json!({ "role": "user", "content": "ping" })];
-    let mut body = protocol::build_body(p.protocol, &p.model, &msgs, false);
+    let mut body = protocol::build_body(p.protocol, &p.model, &msgs, false, "");
+    // 测试连接只验证连通性与鉴权：不发思考参数，否则自动档会带上非法的 auto 值
     match p.protocol {
-        Protocol::Gemini => body["generationConfig"] = serde_json::json!({ "maxOutputTokens": 1 }),
+        Protocol::Gemini => body["generationConfig"]["maxOutputTokens"] = serde_json::json!(1),
         _ => body["max_tokens"] = serde_json::json!(1),
     }
     let url = protocol::endpoint(p.protocol, &p.base_url, &p.model);
-    let resp = protocol::auth(p.protocol, reqwest::Client::new().post(&url), key)
+    let resp = protocol::auth(p.protocol, http().post(&url), key)
         .timeout(Duration::from_secs(12))
         .json(&body)
         .send()
