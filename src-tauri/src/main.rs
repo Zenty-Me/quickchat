@@ -4,6 +4,7 @@ mod protocol;
 
 use std::path::PathBuf;
 use std::str::FromStr;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use protocol::{Delta, Protocol};
@@ -14,7 +15,9 @@ use sha2::{Digest, Sha256};
 use tauri::ipc::Channel;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, WindowEvent};
+use tauri::{
+    AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, PhysicalSize, WindowEvent,
+};
 use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 
@@ -153,6 +156,79 @@ fn sessions_path(app: &AppHandle) -> Result<PathBuf, String> {
     let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     Ok(dir.join("sessions.json"))
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Default)]
+struct WindowState {
+    #[serde(default)]
+    x: i32,
+    #[serde(default)]
+    y: i32,
+    #[serde(default)]
+    w: u32,
+    #[serde(default)]
+    h: u32,
+}
+
+type WindowStateStore = Arc<Mutex<Option<WindowState>>>;
+
+fn window_state_path(app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir.join("window.json"))
+}
+
+fn load_window_state(app: &AppHandle) -> Option<WindowState> {
+    let raw = std::fs::read_to_string(window_state_path(app).ok()?).ok()?;
+    serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()
+}
+
+fn save_window_state(app: &AppHandle, state: &WindowState) -> Result<(), String> {
+    let path = window_state_path(app)?;
+    let raw = serde_json::to_string_pretty(state).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, raw).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+}
+
+/// 只在隐藏/退出时落盘，避免拖动时每个 Moved 事件都写文件
+fn flush_window_state(app: &AppHandle) {
+    let Some(store) = app.try_state::<WindowStateStore>() else {
+        return;
+    };
+    let saved = store.lock().ok().and_then(|g| *g);
+    if let Some(state) = saved {
+        let _ = save_window_state(app, &state);
+    }
+}
+
+/// 保存的矩形与任一显示器有交集才返回坐标，否则返回 None（交给默认居中）
+fn clamp_to_monitors(
+    pos: (i32, i32),
+    size: (u32, u32),
+    monitors: &[(i32, i32, u32, u32)],
+) -> Option<(i32, i32)> {
+    let (x, y) = (pos.0 as i64, pos.1 as i64);
+    let (w, h) = (size.0 as i64, size.1 as i64);
+    monitors
+        .iter()
+        .any(|&(mx, my, mw, mh)| {
+            let (mx, my, mw, mh) = (mx as i64, my as i64, mw as i64, mh as i64);
+            x < mx + mw && x + w > mx && y < my + mh && y + h > my
+        })
+        .then_some(pos)
+}
+
+fn parse_hotkey_arg(s: &str) -> Result<String, String> {
+    let trimmed = s.trim();
+    Shortcut::from_str(trimmed).map_err(|e| format!("快捷键格式不正确：{e}"))?;
+    Ok(trimmed.to_string())
+}
+
+/// 配置里的热键坏掉时的兼底，注册回滚也用它，保证不会一个热键都不剩
+fn shortcut_or_default(hotkey: &str) -> Shortcut {
+    Shortcut::from_str(hotkey)
+        .unwrap_or_else(|_| Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::Space))
 }
 
 fn write_sessions(app: &AppHandle, file: &SessionFile) -> Result<(), String> {
@@ -334,6 +410,72 @@ fn hide_window(app: AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.hide();
     }
+    flush_window_state(&app);
+}
+
+#[tauri::command]
+fn set_hotkey(app: AppHandle, hotkey: String) -> Result<String, String> {
+    let next = parse_hotkey_arg(&hotkey)?;
+    let mut cfg = load_config(&app)?;
+    if cfg.hotkey == next {
+        return Ok(next);
+    }
+    let old = cfg.hotkey.clone();
+    // next 已经过 parse_hotkey_arg 校验，这里不会落到兼底分支
+    let parsed = shortcut_or_default(&next);
+    app.global_shortcut()
+        .unregister_all()
+        .map_err(|e| e.to_string())?;
+    if let Err(e) = app.global_shortcut().register(parsed) {
+        // 注册失败要把旧热键恢复回去，否则用户会失去唤起入口
+        let _ = app.global_shortcut().register(shortcut_or_default(&old));
+        return Err(format!("该快捷键已被其它程序占用：{e}"));
+    }
+    cfg.hotkey = next.clone();
+    write_config(&app, &cfg)?;
+    Ok(next)
+}
+
+#[tauri::command]
+fn get_autostart(app: AppHandle) -> bool {
+    app.autolaunch().is_enabled().unwrap_or(false)
+}
+
+#[tauri::command]
+fn set_autostart(app: AppHandle, enabled: bool) -> Result<(), String> {
+    let launcher = app.autolaunch();
+    if enabled {
+        launcher.enable().map_err(|e| e.to_string())
+    } else {
+        launcher.disable().map_err(|e| e.to_string())
+    }
+}
+
+#[tauri::command]
+fn reset_window(app: AppHandle) -> Result<(), String> {
+    if let Ok(path) = window_state_path(&app) {
+        let _ = std::fs::remove_file(path);
+    }
+    // 内存里的旧坐标也要清掉，否则退出时会又被写回 window.json
+    if let Some(store) = app.try_state::<WindowStateStore>() {
+        if let Ok(mut g) = store.lock() {
+            *g = None;
+        }
+    }
+    let Some(win) = app.get_webview_window("main") else {
+        return Ok(());
+    };
+    win.set_size(LogicalSize::new(760.0, 440.0))
+        .map_err(|e| e.to_string())?;
+    win.center().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn config_dir(app: AppHandle) -> Result<String, String> {
+    app.path()
+        .app_config_dir()
+        .map(|p| p.to_string_lossy().to_string())
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -828,7 +970,12 @@ pub fn run() {
             save_sessions,
             app_version,
             check_update,
-            install_update
+            install_update,
+            set_hotkey,
+            get_autostart,
+            set_autostart,
+            reset_window,
+            config_dir
         ])
         .setup(|app| {
             let handle = app.handle().clone();
@@ -836,26 +983,65 @@ pub fn run() {
             let hotkey = load_config(&handle)
                 .map(|c| c.hotkey)
                 .unwrap_or_else(|_| default_hotkey());
-            let shortcut = Shortcut::from_str(&hotkey).unwrap_or_else(|_| {
-                Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::Space)
-            });
+            let shortcut = shortcut_or_default(&hotkey);
             let _ = app.global_shortcut().register(shortcut);
 
             let first_run = config_path(&handle).map(|p| !p.exists()).unwrap_or(false);
 
+            let store: WindowStateStore = Arc::new(Mutex::new(None));
+            app.manage(store.clone());
+
             if let Some(win) = app.get_webview_window("main") {
+                let saved = load_window_state(&handle);
+                // 显示器拔掉后旧坐标可能落在屏幕外，落不进任何显示器就保留默认居中
+                let areas: Vec<(i32, i32, u32, u32)> = win
+                    .available_monitors()
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|m| {
+                        let p = m.position();
+                        let s = m.size();
+                        (p.x, p.y, s.width, s.height)
+                    })
+                    .collect();
+                if let Some(state) = saved {
+                    if state.w > 0 && state.h > 0 {
+                        let _ = win.set_size(PhysicalSize::new(state.w, state.h));
+                    }
+                    if let Some((x, y)) =
+                        clamp_to_monitors((state.x, state.y), (state.w, state.h), &areas)
+                    {
+                        let _ = win.set_position(PhysicalPosition::new(x, y));
+                    }
+                }
+
                 let w = win.clone();
-                win.on_window_event(move |event| {
-                    if matches!(event, WindowEvent::Focused(false)) {
+                let store = store.clone();
+                win.on_window_event(move |event| match event {
+                    WindowEvent::Focused(false) => {
                         let w = w.clone();
                         std::thread::spawn(move || {
                             // 原生 select 弹层会抢焦点，立刻隐藏会让下拉一打开窗口就消失
                             std::thread::sleep(std::time::Duration::from_millis(250));
                             if !w.is_focused().unwrap_or(false) && !foreground_is_ours() {
                                 let _ = w.hide();
+                                flush_window_state(w.app_handle());
                             }
                         });
                     }
+                    WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
+                        if let (Ok(p), Ok(s)) = (w.outer_position(), w.outer_size()) {
+                            if let Ok(mut g) = store.lock() {
+                                *g = Some(WindowState {
+                                    x: p.x,
+                                    y: p.y,
+                                    w: s.width,
+                                    h: s.height,
+                                });
+                            }
+                        }
+                    }
+                    _ => {}
                 });
                 if first_run {
                     let _ = win.show();
@@ -906,7 +1092,10 @@ pub fn run() {
                         }
                         let _ = app.emit("update-check", ());
                     }
-                    "quit" => app.exit(0),
+                    "quit" => {
+                        flush_window_state(app);
+                        app.exit(0)
+                    }
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, event| {
@@ -950,8 +1139,9 @@ fn main() {
 mod tests {
     use std::time::Duration;
     use super::{
-        digest_ok, download_timeout, is_newer, normalize_sessions, parse_config, parse_release,
-        parse_sessions, sha256_hex, Protocol, Session, SessionFile, Turn,
+        clamp_to_monitors, digest_ok, download_timeout, is_newer, normalize_sessions, parse_config,
+        parse_hotkey_arg, parse_release, parse_sessions, sha256_hex, Protocol, Session, SessionFile,
+        Turn, WindowState,
     };
 
     fn session(id: &str) -> Session {
@@ -1148,5 +1338,68 @@ mod tests {
             "sha256:00",
             "ebf05b0c850773a6e1475226439972d741b56835d3adcec42c9c75272b4132fa"
         ));
+    }
+
+    #[test]
+    fn round_trips_window_state() {
+        let state = WindowState {
+            x: -120,
+            y: 64,
+            w: 760,
+            h: 440,
+        };
+        let raw = serde_json::to_string(&state).unwrap();
+        let back: WindowState = serde_json::from_str(&raw).unwrap();
+        assert_eq!((back.x, back.y, back.w, back.h), (-120, 64, 760, 440));
+    }
+
+    #[test]
+    fn window_state_defaults_missing_fields() {
+        let back: WindowState = serde_json::from_str("{\"w\":800}").unwrap();
+        assert_eq!((back.x, back.y, back.w, back.h), (0, 0, 800, 0));
+    }
+
+    #[test]
+    fn keeps_position_inside_a_monitor() {
+        let monitors = [(0, 0, 1920, 1080)];
+        assert_eq!(
+            clamp_to_monitors((100, 100), (760, 440), &monitors),
+            Some((100, 100))
+        );
+        // 部分越界但仍与屏幕有交集：保留，交给系统修正
+        assert_eq!(
+            clamp_to_monitors((-500, 100), (760, 440), &monitors),
+            Some((-500, 100))
+        );
+    }
+
+    #[test]
+    fn drops_position_outside_every_monitor() {
+        let monitors = [(0, 0, 1920, 1080), (1920, 0, 2560, 1440)];
+        assert_eq!(clamp_to_monitors((5000, 5000), (760, 440), &monitors), None);
+        assert_eq!(clamp_to_monitors((0, 0), (760, 440), &[]), None);
+        // 落在第二块屏幕上也算有效
+        assert_eq!(
+            clamp_to_monitors((2000, 100), (760, 440), &monitors),
+            Some((2000, 100))
+        );
+    }
+
+    #[test]
+    fn accepts_well_formed_hotkeys() {
+        assert_eq!(
+            parse_hotkey_arg(" Ctrl+Shift+Space ").unwrap(),
+            "Ctrl+Shift+Space"
+        );
+        assert_eq!(parse_hotkey_arg("Ctrl+Alt+Q").unwrap(), "Ctrl+Alt+Q");
+        assert_eq!(parse_hotkey_arg("F9").unwrap(), "F9");
+    }
+
+    #[test]
+    fn rejects_bad_hotkeys() {
+        assert!(parse_hotkey_arg("Ctrl+Shift+").is_err());
+        assert!(parse_hotkey_arg("Ctrl+Q+Shift").is_err());
+        assert!(parse_hotkey_arg("").is_err());
+        assert!(parse_hotkey_arg("Ctrl+").is_err());
     }
 }

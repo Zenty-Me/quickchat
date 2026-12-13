@@ -712,15 +712,194 @@ $("save").onclick = async () => {
 
 // ---------- 视图切换 ----------
 
+let appVersion = ""; // app_version 只读一次，更新页与关于页共用
+let windowPaneLoaded = false;
+let aboutPaneLoaded = false;
+let recordingHotkey = false;
+let recordedHotkey = "";
+
+function showPane(name) {
+  for (const b of document.querySelectorAll(".snav-btn"))
+    b.classList.toggle("on", b.dataset.pane === name);
+  for (const p of document.querySelectorAll("#settings .pane")) p.hidden = p.dataset.pane !== name;
+  $("settings-hint").hidden = name !== "providers";
+  document.querySelector(".panes").scrollTop = 0;
+  if (recordingHotkey && name !== "hotkey") stopRecording();
+  if (name === "window" && !windowPaneLoaded) renderWindowPane();
+  if (name === "about") renderAboutPane();
+}
+
+function setHotkeyHint(text, kind) {
+  const el = $("hotkey-hint");
+  el.className = kind || "muted";
+  el.textContent = text;
+}
+
+function renderHotkey() {
+  if (!recordingHotkey) $("hotkey-input").value = config.hotkey || "";
+  setHotkeyHint("");
+  $("about-hotkey").textContent = config.hotkey || "未设置";
+}
+
+// 修饰键单独按下不生成结果，等主键
+function hotkeyFromEvent(e) {
+  const mods = [];
+  if (e.ctrlKey) mods.push("Ctrl");
+  if (e.altKey) mods.push("Alt");
+  if (e.shiftKey) mods.push("Shift");
+  if (e.metaKey) mods.push("Super"); // Rust 只认 Super/CMD，不认 Meta
+  let key = e.key;
+  if (["Control", "Alt", "Shift", "Meta"].includes(key)) return "";
+  // 字母数字统一大驼峰：parse_key 认的是 Q 而不是 event.code 的 KeyQ 形式
+  if (key === " ") key = "Space";
+  else if (key.length === 1) key = key.toUpperCase();
+  else {
+    const named = { ArrowUp: "Up", ArrowDown: "Down", ArrowLeft: "Left", ArrowRight: "Right" };
+    key = named[key] || key;
+  }
+  return [...mods, key].join("+");
+}
+
+function stopRecording() {
+  recordingHotkey = false;
+  $("hotkey-input").classList.remove("recording");
+  $("hotkey-record").textContent = "录制";
+  $("hotkey-input").value = recordedHotkey || config.hotkey || "";
+}
+
+function startRecording() {
+  recordingHotkey = true;
+  recordedHotkey = "";
+  $("hotkey-input").value = "请按下组合键…";
+  $("hotkey-input").classList.add("recording");
+  $("hotkey-record").textContent = "取消";
+  setHotkeyHint("按 Esc 取消录制", "muted");
+}
+
+$("hotkey-record").onclick = () => {
+  if (recordingHotkey) {
+    stopRecording();
+    setHotkeyHint("");
+  } else startRecording();
+};
+
+// 捕获阶段才抢得到 Ctrl+Shift+Space：默认处理器里 Electron/WebView 会先吃掉
+window.addEventListener(
+  "keydown",
+  (e) => {
+    if (!recordingHotkey) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.key === "Escape") return stopRecording();
+    const hk = hotkeyFromEvent(e);
+    if (!hk) return; // 只按了修饰键，继续等主键
+    recordedHotkey = hk;
+    recordingHotkey = false;
+    $("hotkey-input").value = hk;
+    $("hotkey-input").classList.remove("recording");
+    $("hotkey-record").textContent = "录制";
+    setHotkeyHint("点保存生效", "muted");
+  },
+  true,
+);
+
+// 录制时上面的捕获监听已 stopPropagation，全局 Esc 隐藏窗口不会跟着触发
+$("hotkey-save").onclick = async () => {
+  if (recordingHotkey) return setHotkeyHint("先按下组合键再保存", "muted");
+  const hotkey = recordedHotkey || $("hotkey-input").value.trim();
+  if (!hotkey) return setHotkeyHint("请先录制一组组合键", "muted");
+  if (hotkey === config.hotkey) return setHotkeyHint("与当前热键相同", "muted");
+  const btn = $("hotkey-save");
+  btn.disabled = true;
+  try {
+    const saved = await invoke("set_hotkey", { hotkey });
+    config.hotkey = saved || hotkey;
+    // 不同步 config 的话下一次 set_config 会把旧热键写回去覆盖
+    scheduleSaveConfig();
+    recordedHotkey = "";
+    $("hotkey-input").value = config.hotkey;
+    $("about-hotkey").textContent = config.hotkey;
+    setHotkeyHint("已生效，无需重启", "ok");
+  } catch (e) {
+    setHotkeyHint(String(e), "err");
+  } finally {
+    btn.disabled = false;
+  }
+};
+
+function setWindowHint(text, kind) {
+  const el = $("window-hint");
+  el.className = kind || "muted";
+  el.textContent = text;
+}
+
+async function renderWindowPane() {
+  windowPaneLoaded = true;
+  try {
+    $("autostart").checked = await invoke("get_autostart");
+  } catch (e) {
+    setWindowHint(`无法读取开机自启状态：${cut(String(e), 60)}`, "err");
+  }
+}
+
+function renderAboutPane() {
+  $("about-version").textContent = appVersion ? "v" + appVersion : "未知";
+  $("about-hotkey").textContent = config.hotkey || "未设置";
+  if (aboutPaneLoaded) return;
+  aboutPaneLoaded = true;
+  invoke("config_dir")
+    .then((dir) => ($("config-dir").value = dir))
+    .catch(() => ($("config-dir").value = "读取失败"));
+}
+
+$("autostart").onchange = async (e) => {
+  const box = e.target;
+  const want = box.checked;
+  try {
+    await invoke("set_autostart", { enabled: want });
+    setWindowHint(want ? "已开启开机自启" : "已关闭开机自启", "ok");
+  } catch (err) {
+    box.checked = !want; // 失败回滚，别让勾选状态谎报成功
+    setWindowHint(`设置失败：${cut(String(err), 60)}`, "err");
+  }
+};
+
+$("reset-window").onclick = async () => {
+  const btn = $("reset-window");
+  btn.disabled = true;
+  try {
+    await invoke("reset_window");
+    setWindowHint("已重置", "ok");
+  } catch (e) {
+    setWindowHint(`重置失败：${cut(String(e), 60)}`, "err");
+  } finally {
+    btn.disabled = false;
+  }
+};
+
+$("copy-dir").onclick = () => {
+  copyText($("config-dir").value);
+  const btn = $("copy-dir");
+  btn.textContent = "已复制";
+  setTimeout(() => (btn.textContent = "复制"), 1200);
+};
+
+document.querySelector(".snav").onclick = (e) => {
+  const b = e.target.closest(".snav-btn");
+  if (b) showPane(b.dataset.pane);
+};
+
 function showSettings() {
   askView.hidden = true;
   settingsView.hidden = false;
   openPanel(false);
   if (updateInfo) renderUpdate(updateInfo);
+  showPane("providers");
   renderCards();
   if (editId) openEdit(editId);
   else if (activeProvider()) openEdit(config.active);
   else $("edit").hidden = true;
+  renderHotkey();
 }
 
 // 离开设置页前把未落盘的编辑补存，避免「改了没保存就切换」丢数据
@@ -754,15 +933,19 @@ $("close").onclick = () => {
 };
 $("settings-btn").onclick = showSettings;
 $("back").onclick = () => leaveSettings();
+$("snav-back").onclick = () => leaveSettings();
 $("check-update").onclick = checkForUpdate;
 $("do-update").onclick = installUpdate;
 
 invoke("app_version")
   .then((v) => {
+    appVersion = v;
     $("app-version").textContent = `当前版本 v${v}`;
+    $("about-version").textContent = `v${v}`;
   })
   .catch(() => {
     $("app-version").textContent = "当前版本未知";
+    $("about-version").textContent = "未知";
   });
 
 $("copy").onclick = () => {
@@ -825,6 +1008,7 @@ listen("goto-settings", () => {
 
 listen("update-check", () => {
   showSettings();
+  showPane("update");
   checkForUpdate();
 });
 
@@ -833,7 +1017,10 @@ listen("update-available", (event) => {
   const info = event.payload;
   if (!info || !info.version) return;
   if (settingsView.hidden) updateInfo = info;
-  else renderUpdate(info);
+  else {
+    showPane("update");
+    renderUpdate(info);
+  }
 });
 
 loadConfig();

@@ -256,7 +256,112 @@ button.icon:hover { color: var(--fg); border: none; }
 
 button:disabled { opacity: 0.45; cursor: default; }
 
-#settings { gap: 8px; }
+/* 设置页：左侧分类栏 + 右侧内容面板；520px 宽窗口下右侧剩约 390px */
+#settings {
+  flex-direction: row;
+  gap: 8px;
+  color-scheme: dark; /* 否则 WebView 把复选框画成白块，勾选状态看不出来 */
+}
+
+.snav {
+  flex: 0 0 96px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.snav-btn {
+  border: none;
+  background: none;
+  text-align: left;
+  padding: 6px 8px;
+  border-radius: 6px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.snav-btn:hover { border: none; background: #242833; color: var(--fg); }
+.snav-btn.on { background: #26314a; color: var(--fg); }
+
+.snav-back { margin-top: auto; text-align: left; padding: 6px 8px; }
+
+.pmain {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.panes {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-right: 4px;
+}
+
+.pane {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.pane-title { font-size: 13px; font-weight: 600; }
+
+.pane-desc {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.6;
+  color: var(--muted);
+}
+
+/* 窗口/关于页的单行设置项 */
+.srow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg-soft);
+}
+
+.scopy {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.sname { font-size: 12px; }
+
+.srow input[type="checkbox"] {
+  flex: 0 0 auto;
+  width: 15px;
+  height: 15px;
+  padding: 0;
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+#hotkey-input {
+  font-family: Consolas, "Cascadia Mono", monospace;
+  letter-spacing: 0.02em;
+}
+#hotkey-input.recording { border-color: var(--accent); color: var(--accent); }
+
+#config-dir { font-size: 11px; }
+
+#hotkey-hint, #window-hint { font-size: 11px; }
+#hotkey-hint.muted, #window-hint.muted { color: var(--muted); }
+#hotkey-hint.ok, #window-hint.ok { color: #5ad19a; }
+#hotkey-hint.err, #window-hint.err { color: #ff7a6b; }
 
 .field {
   display: flex;
@@ -276,17 +381,6 @@ button:disabled { opacity: 0.45; cursor: default; }
   font-size: 11px;
   color: var(--muted);
   margin-bottom: 5px;
-}
-
-#settings .scroll {
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding-right: 4px;
-  margin-bottom: 8px;
 }
 
 .sec-head {

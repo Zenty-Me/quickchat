@@ -4,7 +4,7 @@
 
 ## 定位
 
-一个「不想打断当前工作」的即时问答小工具：按 `Ctrl+Shift+Space` 弹出悬浮窗，剪贴板里的文本自动带入，回车即问，答案流式显示，Esc 或点到别处就消失。常驻托盘，不是需要专门打开的聊天应用。
+一个「不想打断当前工作」的即时问答小工具：按热键（默认 `Ctrl+Shift+Space`，可在设置里改）弹出悬浮窗，剪贴板里的文本自动带入，回车即问，答案流式显示，Esc 或点到别处就消失。常驻托盘，不是需要专门打开的聊天应用。
 
 目标按优先级：
 
@@ -16,7 +16,8 @@
 
 - **会话管理**：多会话、可切换、可改名删除、跨启动保留。数据在 `%APPDATA%\com.quickchat.app\sessions.json`（`SessionFile { active, sessions }` / `Session { id, title, updated_at, messages }`），Rust 侧只读写落盘，状态在前端（`ui/app.js` 的 `sessionFile`）。`ask` 的上下文由当前会话 `messages` 派生，仍截断为最后 6 条。
 - **服务商配置**：`ui/presets.js` 内置 16 家服务商目录（地址、常用模型、品牌色），卡片点选即切换；接口地址自动推断协议；模型留空且有 Key 时可拉取列表。
-- **窗口可缩放**：`resizable: true`，最小 CSS 520×360。无边框窗口去掉 `shadow` 才能四边四角缩放（tao 在有阴影的无边框窗口上只允许拖上边缘）。
+- **窗口可缩放、可拖动、记住位置**：`resizable: true`，最小 CSS 520×360。无边框窗口去掉 `shadow` 才能四边四角缩放（tao 在有阴影的无边框窗口上只允许拖上边缘）。顶栏用 `data-tauri-drag-region="deep"` 让整条可拖，弹出面板要标 `="false"` 防误拖；拖动依赖 `core:window:allow-start-dragging` 等权限，缺权限时 Tauri 的拖拽脚本静默失败（`drag.js` 不 catch 那个 invoke）。位置存 `%APPDATA%\com.quickchat.app\window.json`（`WindowState { x, y, w, h }`，物理像素），只在 `hide`/退出时落盘，启动时若与任何显示器无交集就放弃恢复交给 `center`。
+- **设置页**：左侧 96px 分类栏（服务商 / 快捷键 / 窗口 / 更新 / 关于）+ 右面板，`showPane()` 切 `.snav-btn.on` 与 `section.pane[hidden]`，底部「保存并测试」只在服务商分类显示。快捷键支持录制 + `set_hotkey` 免重启（`unregister_all` 后重注册，注册失败回滚旧热键，否则用户会失去唤起手段）。窗口页有开机自启（`tauri-plugin-autostart`）与重置尺寸。
 - **自更新**：`main.rs` 的 `parse_release`/`is_newer`/`fetch_latest` 拉 GitHub `releases/latest`，比对 `app.package_info().version`；`install_update` 下载到 exe 同目录，边下边算 SHA-256 与 asset 的 `digest` 比对，再改名 `quickchat.old.exe` → 换成新 exe → 启动新进程 → `app.exit(0)`。启动时清 `quickchat.old.exe` 并静默检查，新版只在托盘提示；菜单「检查更新」发 `update-check` 由前端展示。没有用 `tauri-plugin-updater`，因为它要求安装包（`bundle.active = true`），与单 exe 定位冲突。
   - 版本号只在 `src-tauri/Cargo.toml` 写一处；`tauri.conf.json` 不写 `version`，回退到 `CARGO_PKG_VERSION`（`tauri-codegen` 的 `context.rs:259`）。发版时只改 Cargo.toml 的 `version`，再打 tag 传 exe。
   - GitHub asset 必须带 `digest`（gh CLI 上传自动生成），空 digest 时跳过校验。exe 无代码签名，首次运行会被 SmartScreen 拦一次。
@@ -49,7 +50,7 @@
 ## 运行与验证
 
 - 构建：`cd src-tauri && cargo build --release` → `src-tauri\target\release\quickchat.exe`。
-- 测试：`cd src-tauri && cargo test`（当前 24 个用例）。改动 `protocol.rs` 或 `parse_config`/`normalize`/`normalize_sessions`/`parse_release`/`is_newer` 必须跑。
+- 测试：`cd src-tauri && cargo test`（当前 30 个用例）。改动 `protocol.rs` 或 `parse_config`/`normalize`/`normalize_sessions`/`parse_release`/`is_newer`/`clamp_to_monitors`/`parse_hotkey_arg` 必须跑。
 - 前端语法检查：`node --input-type=module --check < ui/app.js`（`presets.js` 同理）。
 - 本机未装 `cargo tauri`；改前端无需额外构建步骤，但 UI 只能靠实际运行 exe 验证（无自动化 UI 测试），交付时说明验证到哪一步。可用 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS='--remote-debugging-port=9222'` 启动 exe，再用 CDP 在真实 WebView 里点击与截图，比 Win32 模拟点击可靠。
 
@@ -58,9 +59,9 @@
 - **API Key 不进前端、不进 `config.json`**：存 Windows 凭据管理器（service `quickchat`，账户名 = provider id）；`QUICKCHAT_API_KEY` 仅作调试兜底。这条不随功能扩展放宽。
 - **所有对外 HTTP 请求由 Rust 侧发出**。前端不做网络请求；CSP `connect-src` 不含外网，不要为图省事放宽。
 - **CSP 有两份**（`src-tauri/tauri.conf.json` 的 `app.security.csp` 与 `ui/index.html` 的 meta），改一处必须同步另一处。`style-src 'self'` 会拦 `style="..."` 内联样式，动态颜色要走 CSSOM（`el.style.background = ...`），别用属性拼字符串。
-- 配置在 `%APPDATA%\com.quickchat.app\config.json`，会话在 `sessions.json`；旧格式迁移只写 `config.json.bak`，不删用户原始数据。会话文件解析失败一律退回默认值，不覆盖原文件。
+- 配置在 `%APPDATA%\com.quickchat.app\config.json`，会话在 `sessions.json`，窗口位置在 `window.json`（三项都由 Rust 读写，前端只持内存状态）；旧格式迁移只写 `config.json.bak`，不删用户原始数据。会话/窗口文件解析失败一律退回默认值，不覆盖原文件。
 - 协议差异只写在 `protocol.rs`，`main.rs` 不按协议分支（例外：`probe_chat` 里按协议设置探测用 token 上限的一处 match）。新增协议或新增消息形态 = 扩 `Protocol` 及 `endpoint`/`build_body`/`auth`/`parse_line`/`parse_models` 分支 + 单测。
-- 前后端契约是 13 个 Tauri 命令：`get_config`、`set_config`、`key_status`、`set_key`、`hide_window`、`ask`、`list_models`、`test_connection`、`get_sessions`、`save_sessions`、`app_version`、`check_update`、`install_update`；`ask` 通过 `Channel<StreamEvent>` 回传（`{"t":"Delta"|"Done"|"Error","v":...}`）。改签名或加命令要同步 `ui/app.js`。
+- 前后端契约是 18 个 Tauri 命令：`get_config`、`set_config`、`key_status`、`set_key`、`hide_window`、`ask`、`list_models`、`test_connection`、`get_sessions`、`save_sessions`、`app_version`、`check_update`、`install_update`、`set_hotkey`、`get_autostart`、`set_autostart`、`reset_window`、`config_dir`；`ask` 通过 `Channel<StreamEvent>` 回传（`{"t":"Delta"|"Done"|"Error","v":...}`）。改签名或加命令要同步 `ui/app.js`。
 - 已知限制：Anthropic 固定 `max_tokens: 2048`；模型列表只取第一页。属于待改进项，改动前说明方案。
 
 ## 规则补充
