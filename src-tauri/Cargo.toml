@@ -1,6 +1,6 @@
 [package]
 name = "quickchat"
-version = "0.3.1"
+version = "0.3.2"
 description = "Quick Q&A from a global hotkey"
 edition = "2021"
 rust-version = "1.77"
