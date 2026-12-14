@@ -127,6 +127,8 @@ fn default_pin_hotkey() -> String {
 struct Turn {
     role: String,
     content: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    images: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -528,6 +530,7 @@ fn config_dir(app: AppHandle) -> Result<String, String> {
 async fn ask(
     app: AppHandle,
     prompt: String,
+    images: Vec<String>,
     history: Vec<Turn>,
     channel: Channel<StreamEvent>,
 ) -> Result<(), String> {
@@ -555,9 +558,17 @@ async fn ask(
 
     let mut messages = vec![serde_json::json!({ "role": "system", "content": SYSTEM_PROMPT })];
     for t in &history {
-        messages.push(serde_json::json!({ "role": t.role, "content": t.content }));
+        let mut m = serde_json::json!({ "role": t.role, "content": t.content });
+        if !t.images.is_empty() {
+            m["images"] = serde_json::json!(t.images);
+        }
+        messages.push(m);
     }
-    messages.push(serde_json::json!({ "role": "user", "content": prompt }));
+    let mut cur = serde_json::json!({ "role": "user", "content": prompt });
+    if !images.is_empty() {
+        cur["images"] = serde_json::json!(images);
+    }
+    messages.push(cur);
 
     let url = protocol::endpoint(p.protocol, &p.base_url, &p.model);
     // 自动档每轮现算：难题才给额外思考时间，小问题不陪着想几十秒
@@ -1355,6 +1366,9 @@ mod tests {
         let t: Turn = serde_json::from_str(r#"{"role":"user","content":"hi"}"#).unwrap();
         assert_eq!(t.role, "user");
         assert_eq!(t.content, "hi");
+        assert!(t.images.is_empty());
+        // 无图片时不写出 images 字段，保持旧会话文件紧凑
+        assert!(!serde_json::to_string(&t).unwrap().contains("images"));
     }
 
     #[test]
@@ -1415,6 +1429,7 @@ mod tests {
                 messages: vec![Turn {
                     role: "user".into(),
                     content: "hi".into(),
+                    images: Vec::new(),
                 }],
             }],
         };

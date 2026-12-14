@@ -232,6 +232,21 @@ textarea:focus, input:focus, select:focus { border-color: var(--accent); }
   white-space: pre-wrap;
 }
 
+.msg-imgs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.msg-imgs + * { margin-top: 6px; }
+.msg-imgs img {
+  max-width: 180px;
+  max-height: 140px;
+  border-radius: 6px;
+  object-fit: cover;
+  display: block;
+  border: 1px solid var(--line);
+}
+
 .msg.ai > .body {
   background: var(--bg-soft);
   border: 1px solid var(--line);
@@ -320,6 +335,42 @@ textarea:focus, input:focus, select:focus { border-color: var(--accent); }
 }
 
 .composer { display: flex; flex-direction: column; gap: 6px; flex: 0 0 auto; }
+
+.imgs-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.img-chip {
+  position: relative;
+  width: 48px;
+  height: 48px;
+  border-radius: 6px;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  background: var(--bg-soft);
+  flex: 0 0 auto;
+}
+.img-chip img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.img-chip button {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.65);
+  color: #fff;
+  font-size: 11px;
+  line-height: 16px;
+}
 
 button {
   border: 1px solid var(--line);

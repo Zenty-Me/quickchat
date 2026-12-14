@@ -47,12 +47,47 @@ fn system_text(messages: &[Value]) -> String {
         .join("\n")
 }
 
+fn split_data_url(url: &str) -> Option<(&str, &str)> {
+    let rest = url.strip_prefix("data:")?;
+    let (meta, data) = rest.split_once(',')?;
+    let mime = meta.strip_suffix(";base64")?;
+    if mime.is_empty() || data.is_empty() {
+        return None;
+    }
+    Some((mime, data))
+}
+
+fn msg_images(m: &Value) -> Vec<&str> {
+    m["images"]
+        .as_array()
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default()
+}
+
 /// `thinking` 为空表示不发送任何思考参数（跟随服务商默认），其余值按协议下发：
 /// OpenAI 系直接作为 `reasoning_effort`（none/low/medium/…）；Anthropic 与 Gemini 只认 "off"。
 pub fn build_body(p: Protocol, model: &str, messages: &[Value], stream: bool, thinking: &str) -> Value {
     match p {
         Protocol::OpenAi => {
-            let mut body = json!({ "model": model, "messages": messages, "stream": stream });
+            let msgs: Vec<Value> = messages
+                .iter()
+                .map(|m| {
+                    let imgs = msg_images(m);
+                    if imgs.is_empty() {
+                        return json!({ "role": m["role"], "content": m["content"] });
+                    }
+                    let mut parts = Vec::new();
+                    let text = m["content"].as_str().unwrap_or_default();
+                    if !text.is_empty() {
+                        parts.push(json!({ "type": "text", "text": text }));
+                    }
+                    for url in imgs {
+                        parts.push(json!({ "type": "image_url", "image_url": { "url": url } }));
+                    }
+                    json!({ "role": m["role"], "content": parts })
+                })
+                .collect();
+            let mut body = json!({ "model": model, "messages": msgs, "stream": stream });
             if !thinking.is_empty() {
                 body["reasoning_effort"] = json!(thinking);
             }
@@ -63,7 +98,26 @@ pub fn build_body(p: Protocol, model: &str, messages: &[Value], stream: bool, th
             let msgs: Vec<Value> = messages
                 .iter()
                 .filter(|m| m["role"] != "system")
-                .map(|m| json!({ "role": m["role"], "content": m["content"] }))
+                .map(|m| {
+                    let imgs = msg_images(m);
+                    if imgs.is_empty() {
+                        return json!({ "role": m["role"], "content": m["content"] });
+                    }
+                    let mut parts = Vec::new();
+                    for url in imgs {
+                        if let Some((mime, data)) = split_data_url(url) {
+                            parts.push(json!({
+                                "type": "image",
+                                "source": { "type": "base64", "media_type": mime, "data": data }
+                            }));
+                        }
+                    }
+                    let text = m["content"].as_str().unwrap_or_default();
+                    if !text.is_empty() {
+                        parts.push(json!({ "type": "text", "text": text }));
+                    }
+                    json!({ "role": m["role"], "content": parts })
+                })
                 .collect();
             let mut body = json!({
                 "model": model,
@@ -86,13 +140,32 @@ pub fn build_body(p: Protocol, model: &str, messages: &[Value], stream: bool, th
             for m in messages.iter().filter(|m| m["role"] != "system") {
                 let role = if m["role"] == "assistant" { "model" } else { "user" };
                 let text = m["content"].as_str().unwrap_or_default();
+                let imgs = msg_images(m);
+                let mut parts: Vec<Value> = Vec::new();
+                if !text.is_empty() || imgs.is_empty() {
+                    parts.push(json!({ "text": text }));
+                }
+                for url in imgs {
+                    if let Some((mime, data)) = split_data_url(url) {
+                        parts.push(json!({ "inlineData": { "mimeType": mime, "data": data } }));
+                    }
+                }
                 match contents.last_mut() {
                     // Gemini 要求 user/model 交替，相邻同角色必须合并
                     Some(last) if last["role"] == role => {
-                        let prev = last["parts"][0]["text"].as_str().unwrap_or_default();
-                        last["parts"] = json!([{ "text": format!("{prev}\n{text}") }]);
+                        let arr = last["parts"].as_array_mut().unwrap();
+                        if arr.len() == 1
+                            && parts.len() == 1
+                            && arr[0].get("text").is_some()
+                            && parts[0].get("text").is_some()
+                        {
+                            let prev = arr[0]["text"].as_str().unwrap_or_default();
+                            arr[0] = json!({ "text": format!("{prev}\n{text}") });
+                        } else {
+                            arr.extend(parts);
+                        }
                     }
-                    _ => contents.push(json!({ "role": role, "parts": [{ "text": text }] })),
+                    _ => contents.push(json!({ "role": role, "parts": parts })),
                 }
             }
             let mut body = json!({ "contents": contents });
@@ -217,6 +290,39 @@ pub fn parse_models(p: Protocol, v: &Value) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encodes_images_per_protocol() {
+        let img = "data:image/png;base64,iVBORw0KGgo=";
+        let msgs = vec![json!({"role":"user","content":"看图","images":[img]})];
+
+        let oa = build_body(Protocol::OpenAi, "m", &msgs, true, "");
+        let oa_parts = oa["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(oa_parts.len(), 2);
+        assert_eq!(oa_parts[0], json!({"type":"text","text":"看图"}));
+        assert_eq!(oa_parts[1], json!({"type":"image_url","image_url":{"url":img}}));
+
+        let an = build_body(Protocol::Anthropic, "c", &msgs, true, "");
+        let an_parts = an["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(an_parts.len(), 2);
+        assert_eq!(an_parts[0]["type"], "image");
+        assert_eq!(an_parts[0]["source"]["media_type"], "image/png");
+        assert_eq!(an_parts[0]["source"]["data"], "iVBORw0KGgo=");
+        assert_eq!(an_parts[1], json!({"type":"text","text":"看图"}));
+
+        let gm = build_body(Protocol::Gemini, "g", &msgs, true, "");
+        let gm_parts = gm["contents"][0]["parts"].as_array().unwrap();
+        assert_eq!(gm_parts.len(), 2);
+        assert_eq!(gm_parts[0], json!({"text":"看图"}));
+        assert_eq!(gm_parts[1]["inlineData"]["mimeType"], "image/png");
+        assert_eq!(gm_parts[1]["inlineData"]["data"], "iVBORw0KGgo=");
+
+        // 纯图无文字时不发空 text 块
+        let img_only = vec![json!({"role":"user","content":"","images":[img]})];
+        assert_eq!(build_body(Protocol::OpenAi, "m", &img_only, true, "")["messages"][0]["content"].as_array().unwrap().len(), 1);
+        assert_eq!(build_body(Protocol::Anthropic, "c", &img_only, true, "")["messages"][0]["content"].as_array().unwrap().len(), 1);
+        assert_eq!(build_body(Protocol::Gemini, "g", &img_only, true, "")["contents"][0]["parts"].as_array().unwrap().len(), 1);
+    }
 
     #[test]
     fn sends_thinking_switch_per_protocol() {

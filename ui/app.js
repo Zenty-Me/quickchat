@@ -25,6 +25,8 @@ let delArmedId = "";
 let delSessionId = "";
 let persistTimer = 0;
 let keyTimer = 0;
+let pendingImages = [];
+const MAX_IMAGES = 4;
 
 const newId = () => "p" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
 // 按码点截断：UTF-16 slice 会切出孤立代理项，serde_json 拒绝整份 save_sessions 负载
@@ -70,8 +72,26 @@ function bubble(m) {
   el.className = "msg " + (m.role === "user" ? "me" : "ai");
   const body = document.createElement("div");
   body.className = "body";
-  if (m.role === "user") body.textContent = m.content;
-  else body.innerHTML = md(m.content);
+  if (m.role === "user") {
+    if (m.images && m.images.length) {
+      const imgs = document.createElement("div");
+      imgs.className = "msg-imgs";
+      for (const src of m.images) {
+        if (typeof src !== "string" || !src.startsWith("data:image/")) continue;
+        const img = document.createElement("img");
+        img.src = src;
+        imgs.append(img);
+      }
+      if (imgs.childElementCount) body.append(imgs);
+    }
+    if (m.content) {
+      const txt = document.createElement("div");
+      txt.textContent = m.content;
+      body.append(txt);
+    }
+  } else {
+    body.innerHTML = md(m.content);
+  }
   el.append(body);
   if (m.role !== "user") el.append(msgActs(() => m.content));
   return el;
@@ -204,10 +224,12 @@ function clearThread() {
 let appliedKey = "";
 function applySession() {
   const s = curSession();
-  const key = s ? `${s.id}|${s.messages.length}|${s.messages.at(-1)?.content.length ?? 0}` : "";
+  const last = s?.messages.at(-1);
+  const key = s ? `${s.id}|${s.messages.length}|${last?.content.length ?? 0}|${last?.images?.length ?? 0}` : "";
   if (key && key === appliedKey && !streaming) return;
   clearThread();
   qEl.value = "";
+  clearPendingImages();
   appliedKey = key;
   if (!s) return;
   for (const m of s.messages) threadEl.append(bubble(m));
@@ -301,6 +323,7 @@ function createSession() {
   if (cur && !cur.messages.length) {
     qEl.value = "";
     qEl.style.height = "auto";
+    clearPendingImages();
     qEl.focus();
     return;
   }
@@ -384,27 +407,118 @@ document.addEventListener("pointerdown", (e) => {
   if (!$("sess-panel").hidden && !e.target.closest("#sess-wrap")) openPanel(false);
 });
 
+// ---------- 图片粘贴 ----------
+
+function renderPendingImages() {
+  const bar = $("imgs-bar");
+  bar.hidden = !pendingImages.length;
+  bar.textContent = "";
+  pendingImages.forEach((src, idx) => {
+    const chip = document.createElement("div");
+    chip.className = "img-chip";
+    const img = document.createElement("img");
+    img.src = src;
+    const rm = document.createElement("button");
+    rm.type = "button";
+    rm.textContent = "×";
+    rm.title = "移除图片";
+    rm.onclick = () => {
+      pendingImages.splice(idx, 1);
+      renderPendingImages();
+      qEl.focus();
+    };
+    chip.append(img, rm);
+    bar.append(chip);
+  });
+}
+
+function clearPendingImages() {
+  if (!pendingImages.length) return;
+  pendingImages = [];
+  renderPendingImages();
+}
+
+// 读剪贴板图片为 data URL（CSP 仅允许 data:，不能用 blob:）；大图压到 1600px 以内免撑爆接口和 sessions.json
+function readPastedImage(blob) {
+  return new Promise((resolve, reject) => {
+    const fr = new FileReader();
+    fr.onerror = () => reject(new Error("读取图片失败"));
+    fr.onload = () => {
+      const raw = String(fr.result || "");
+      const img = new Image();
+      img.onerror = () => resolve(raw);
+      img.onload = () => {
+        const maxSide = 1600;
+        const side = Math.max(img.width, img.height);
+        if (side <= maxSide && raw.length <= 600_000) return resolve(raw);
+        const scale = side > maxSide ? maxSide / side : 1;
+        const c = document.createElement("canvas");
+        c.width = Math.max(1, Math.round(img.width * scale));
+        c.height = Math.max(1, Math.round(img.height * scale));
+        const ctx = c.getContext("2d");
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(0, 0, c.width, c.height);
+        ctx.drawImage(img, 0, 0, c.width, c.height);
+        resolve(c.toDataURL("image/jpeg", 0.85));
+      };
+      img.src = raw;
+    };
+    fr.readAsDataURL(blob);
+  });
+}
+
+document.addEventListener("paste", async (e) => {
+  if (!settingsView.hidden) return;
+  const items = e.clipboardData?.items;
+  if (!items) return;
+  const blobs = [];
+  for (const it of items) {
+    if (it.type && it.type.startsWith("image/")) {
+      const f = it.getAsFile();
+      if (f) blobs.push(f);
+    }
+  }
+  if (!blobs.length) return;
+  e.preventDefault();
+  for (const blob of blobs) {
+    if (pendingImages.length >= MAX_IMAGES) {
+      statusEl.textContent = `最多附加 ${MAX_IMAGES} 张图片`;
+      break;
+    }
+    try {
+      pendingImages.push(await readPastedImage(blob));
+    } catch {
+      statusEl.textContent = "读取剪贴板图片失败";
+    }
+  }
+  renderPendingImages();
+  qEl.focus();
+});
+
 // ---------- 问答 ----------
 
 async function send() {
   const prompt = qEl.value.trim();
-  if (!prompt) return;
+  const imgs = pendingImages.slice();
+  if (!prompt && !imgs.length) return;
   if (streaming) {
     // 正在生成时再按回车：停掉上一轮，直接发新问题，别让用户等
     invoke("stop_ask").catch(() => {});
     finishStream(streamText, "");
   }
 
-  // 流式期间用户可能切会话，回答必须记回发起时那个会话
+  // 流式期间用户可能切会话，回答必须记回发起时那个会话；历史要在入库前截取，避免把本轮发两次
   const target = curSession();
+  const history = sessionHistory();
   const p0 = prompt;
   qEl.value = "";
   qEl.style.height = "auto";
+  clearPendingImages();
   setBusy(true);
 
-  addMsgEl(bubble({ role: "user", content: p0 }), true);
+  addMsgEl(bubble({ role: "user", content: p0, images: imgs }), true);
   // 立刻入库：流式中切走会话也不会丢掉这句提问
-  recordTurn(target, p0, "");
+  recordTurn(target, p0, "", imgs);
   // 首字到达前先占位，避免点完发送像卡死
   streamEl = document.createElement("div");
   streamEl.className = "msg ai pending";
@@ -443,7 +557,7 @@ async function send() {
   };
 
   try {
-    await invoke("ask", { prompt: p0, history: sessionHistory(), channel });
+    await invoke("ask", { prompt: p0, images: imgs, history, channel });
   } catch (e) {
     finishStream(streamText, String(e));
   }
@@ -486,10 +600,16 @@ function finishStream(text, err) {
   scrollDown(true);
 }
 
-function recordTurn(s, prompt, answer) {
+function recordTurn(s, prompt, answer, images) {
   if (!s || !sessionFile.sessions.includes(s)) return;
-  if (s.title === "新会话" && prompt) s.title = cut(prompt, 20);
-  if (prompt) s.messages.push({ role: "user", content: prompt });
+  if (s.title === "新会话" && (prompt || images?.length)) {
+    s.title = prompt ? cut(prompt, 20) : "图片提问";
+  }
+  if (prompt || images?.length) {
+    const turn = { role: "user", content: prompt };
+    if (images?.length) turn.images = images;
+    s.messages.push(turn);
+  }
   if (answer) s.messages.push({ role: "assistant", content: answer });
   s.updated_at = Date.now();
   persistSessions();

@@ -26,7 +26,7 @@
 
 **在扩的方向**（功能尚未完整，不是「不做」，实现时不要用现有简化结构把它们挡死）：
 
-- **多模态**：图片、文件等输入。现状是纯文本：`src-tauri/src/main.rs` 的 `Turn { role: String, content: String }` 和 `protocol::build_body` 都按文本构造。加模态要改这两处的数据结构与三协议的消息体编码，给 `Turn` 补 `#[serde(default)]` 附件字段即可兼容旧会话；前端 CSP 的 `img-src 'self' data:` 已允许 base64 预览。
+- **多模态**：已支持图片粘贴输入（剪贴板 `paste` 最多 4 张，大图自动缩放到 1600px/JPEG 压缩，预览条可移除，支持纯图或图文混发）。`Turn.images: Vec<String>`（`#[serde(default, skip_serializing_if = "Vec::is_empty")]`）存 `data:image/...;base64,...` 兼容旧会话；`ask` 新增 `images: Vec<String>` 参数，`protocol::build_body` 按三协议分别编码（OpenAI `image_url`、Anthropic `source.base64`、Gemini `inlineData`）。文件/拖拽等其余模态待扩。
 - **前端能力优化**：前端可能变复杂。现状 `ui/` 是无打包器的静态目录（`app.js` 用原生 ES module，`presets.js` 与其同目录），「无前端打包器」是当前事实而非禁令；若复杂到确需构建链或框架，先和用户确认再引入，不要静默扩容。
 
 明确不做：
